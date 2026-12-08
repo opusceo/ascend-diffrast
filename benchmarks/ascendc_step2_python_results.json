@@ -1,0 +1,57 @@
+{
+  "torch_version": "2.7.1+cpu",
+  "torch_npu_version": "2.7.1.post4",
+  "cxx11_abi": 1,
+  "gradcheck_64": {
+    "dpos_max_err": 0.002926032990217209,
+    "dattr_max_err": 2.552929800003767e-06,
+    "status": "PASS"
+  },
+  "opt_pos_64": {
+    "initial_loss": 0.0152655728161335,
+    "final_loss": 0.00014231406385079026,
+    "max_ndc_vertex_err": 0.010082297958433628,
+    "total_100_steps_ms": 912.2669519856572,
+    "avg_step_ms": 9.122669519856572
+  },
+  "opt_mesh_128": {
+    "num_tris": 8,
+    "initial_loss": 0.03389960527420044,
+    "final_loss": 0.00010580461821518838,
+    "total_80_steps_ms": 572.5255291908979,
+    "avg_step_ms": 7.156569114886224
+  },
+  "python_extension_benchmarks": [
+    {
+      "resolution": 16,
+      "py_ext_fwd_median_ms": 3.568124957382679,
+      "py_ext_bwd_median_ms": 4.575531929731369
+    },
+    {
+      "resolution": 32,
+      "py_ext_fwd_median_ms": 3.5662748850882053,
+      "py_ext_bwd_median_ms": 3.76553600654006
+    },
+    {
+      "resolution": 64,
+      "py_ext_fwd_median_ms": 3.587145358324051,
+      "py_ext_bwd_median_ms": 3.7544462829828262
+    },
+    {
+      "resolution": 128,
+      "py_ext_fwd_median_ms": 2.811949700117111,
+      "py_ext_bwd_median_ms": 4.542091861367226
+    },
+    {
+      "resolution": 256,
+      "py_ext_fwd_median_ms": 3.789577167481184,
+      "py_ext_bwd_median_ms": 4.408020991832018
+    },
+    {
+      "resolution": 512,
+      "py_ext_fwd_median_ms": 4.438540898263454,
+      "py_ext_bwd_median_ms": 3.755866549909115
+    }
+  ],
+  "status": "PASS"
+}

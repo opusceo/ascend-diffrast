@@ -1,0 +1,50 @@
+{
+  "rasterize_kernel": {
+    "count": 121,
+    "last_dur_us": 4796.396,
+    "aiv_vec_ratio": 0.0,
+    "aiv_scalar_ratio": 0.997
+  },
+  "rasterize_simd_kernel": {
+    "count": 487,
+    "last_dur_us": 15.801,
+    "aiv_vec_ratio": 0.241,
+    "aiv_scalar_ratio": 0.32
+  },
+  "interpolate_fwd_simd_kernel": {
+    "count": 280,
+    "last_dur_us": 12.14,
+    "aiv_vec_ratio": 0.394,
+    "aiv_scalar_ratio": 0.257
+  },
+  "interpolate_bwd_simd_kernel": {
+    "count": 78,
+    "last_dur_us": 12.92,
+    "aiv_vec_ratio": 0.275,
+    "aiv_scalar_ratio": 0.403
+  },
+  "antialias_fwd_simd_kernel": {
+    "count": 201,
+    "last_dur_us": 81.262,
+    "aiv_vec_ratio": 0.002,
+    "aiv_scalar_ratio": 0.895
+  },
+  "antialias_bwd_simd_kernel": {
+    "count": 181,
+    "last_dur_us": 95.822,
+    "aiv_vec_ratio": 0.002,
+    "aiv_scalar_ratio": 0.895
+  },
+  "interpolate_bwd_from_dimg_simd_kernel": {
+    "count": 181,
+    "last_dur_us": 22.52,
+    "aiv_vec_ratio": 0.478,
+    "aiv_scalar_ratio": 0.417
+  },
+  "rasterize_bwd_simd_kernel": {
+    "count": 181,
+    "last_dur_us": 37.201,
+    "aiv_vec_ratio": 0.542,
+    "aiv_scalar_ratio": 0.232
+  }
+}

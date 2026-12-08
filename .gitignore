@@ -1,0 +1,17 @@
+# Build artifacts
+build/
+build_py/
+dist/
+*.egg-info/
+*.o
+*.a
+*.so
+*.pyc
+__pycache__/
+
+# Profiler and local benchmark outputs
+msprof*/
+PROF_*/
+*_msprof_run.json
+diffrast_bench
+cpu_oracle_test

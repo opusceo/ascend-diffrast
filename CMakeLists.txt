@@ -1,0 +1,93 @@
+cmake_minimum_required(VERSION 3.16)
+project(ascend_diffrast_c LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+endif()
+
+set(RUN_MODE "npu" CACHE STRING "Execution mode (npu)")
+set(SOC_VERSION "Ascend910_9362" CACHE STRING "Ascend SoC version")
+set(ASCEND_CANN_PACKAGE_PATH "/home/developer/Ascend/cann-9.0.0" CACHE STRING "CANN root path")
+option(BUILD_PYTHON_EXT "Build pybind11 + torch_npu Python extension" OFF)
+
+include(${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
+
+ascendc_library(rasterize_kernels STATIC
+    rasterize_kernel.cpp
+    rasterize_simd_kernel.cpp
+    rasterize_backward_kernel.cpp
+    interpolate_simd_kernel.cpp
+    antialias_simd_kernel.cpp
+)
+set_target_properties(rasterize_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+add_executable(diffrast_bench
+    main.cpp
+)
+
+target_link_libraries(diffrast_bench PRIVATE
+    rasterize_kernels
+)
+
+if(BUILD_PYTHON_EXT)
+    find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
+
+    # Extract exact PyTorch + torch_npu C++ ABI and paths from the active Python environment
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -c "import torch, torch_npu, pybind11, os; print(int(torch._C._GLIBCXX_USE_CXX11_ABI)); print(os.path.dirname(torch.__file__)); print(os.path.dirname(torch_npu.__file__)); print(pybind11.get_cmake_dir())"
+        OUTPUT_VARIABLE TORCH_NPU_INFO
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE TORCH_NPU_RES
+    )
+    if(NOT TORCH_NPU_RES EQUAL 0)
+        message(FATAL_ERROR "Failed to query torch, torch_npu, pybind11 from ${Python3_EXECUTABLE}")
+    endif()
+    string(REPLACE "\n" ";" TORCH_NPU_LIST "${TORCH_NPU_INFO}")
+    list(GET TORCH_NPU_LIST 0 CXX11_ABI)
+    list(GET TORCH_NPU_LIST 1 TORCH_DIR)
+    list(GET TORCH_NPU_LIST 2 TORCH_NPU_DIR)
+    list(GET TORCH_NPU_LIST 3 PYBIND11_CMAKE_DIR)
+
+    message(STATUS "PyTorch CXX11_ABI: ${CXX11_ABI}")
+    message(STATUS "TORCH_DIR: ${TORCH_DIR}")
+    message(STATUS "TORCH_NPU_DIR: ${TORCH_NPU_DIR}")
+
+    list(APPEND CMAKE_PREFIX_PATH "${PYBIND11_CMAKE_DIR}")
+    find_package(pybind11 CONFIG REQUIRED)
+
+    pybind11_add_module(_ascend_diffrast_c MODULE
+        python/ascend_diffrast_ext.cpp
+    )
+    target_compile_definitions(_ascend_diffrast_c PRIVATE
+        _GLIBCXX_USE_CXX11_ABI=${CXX11_ABI}
+    )
+    target_include_directories(_ascend_diffrast_c PRIVATE
+        "${TORCH_DIR}/include"
+        "${TORCH_DIR}/include/torch/csrc/api/include"
+        "${TORCH_NPU_DIR}/include"
+    )
+
+    set(_TORCH_NPU_LIBS
+        "${TORCH_DIR}/lib/libtorch.so"
+        "${TORCH_DIR}/lib/libtorch_cpu.so"
+        "${TORCH_DIR}/lib/libtorch_python.so"
+        "${TORCH_DIR}/lib/libc10.so"
+        "${TORCH_NPU_DIR}/lib/libtorch_npu.so"
+    )
+    if(EXISTS "${TORCH_NPU_DIR}/lib/libc10_npu.so")
+        list(APPEND _TORCH_NPU_LIBS "${TORCH_NPU_DIR}/lib/libc10_npu.so")
+    endif()
+
+    target_link_libraries(_ascend_diffrast_c PRIVATE
+        rasterize_kernels
+        ${_TORCH_NPU_LIBS}
+    )
+    set_target_properties(_ascend_diffrast_c PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python/ascend_diffrast"
+        BUILD_RPATH "${TORCH_DIR}/lib;${TORCH_NPU_DIR}/lib"
+        INSTALL_RPATH "${TORCH_DIR}/lib;${TORCH_NPU_DIR}/lib"
+    )
+endif()

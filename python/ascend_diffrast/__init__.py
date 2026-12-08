@@ -1,0 +1,203 @@
+"""PyTorch + torch_npu autograd wrapper around pure Ascend C SIMD kernels."""
+
+from __future__ import annotations
+
+from typing import Tuple
+
+import torch
+
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    torch_npu = None
+
+from . import _ascend_diffrast_c as _C
+
+_GRID_CACHE: dict[Tuple[int, int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_pixel_grid(H: int, W: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+    key = (H, W, str(device))
+    cached = _GRID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ys = torch.arange(H, device=device, dtype=torch.float32) + 0.5
+    xs = torch.arange(W, device=device, dtype=torch.float32) + 0.5
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    gx = gx.reshape(-1).contiguous()
+    gy = gy.reshape(-1).contiguous()
+    _GRID_CACHE[key] = (gx, gy)
+    return gx, gy
+
+
+def _pack_triangles(pos: torch.Tensor, tri: torch.Tensor, H: int, W: int) -> torch.Tensor:
+    """Pack clip-space vertices [V, 4] and triangles [T, 3] into [T, 16] screen-space params."""
+    va = pos[tri[:, 0]]
+    vb = pos[tri[:, 1]]
+    vc = pos[tri[:, 2]]
+    qa = 1.0 / va[:, 3]
+    qb = 1.0 / vb[:, 3]
+    qc = 1.0 / vc[:, 3]
+    ax = (va[:, 0] * qa + 1.0) * (W * 0.5)
+    ay = (va[:, 1] * qa + 1.0) * (H * 0.5)
+    bx = (vb[:, 0] * qb + 1.0) * (W * 0.5)
+    by = (vb[:, 1] * qb + 1.0) * (H * 0.5)
+    cx = (vc[:, 0] * qc + 1.0) * (W * 0.5)
+    cy = (vc[:, 1] * qc + 1.0) * (H * 0.5)
+    area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    inv_area = 1.0 / area
+
+    def _top(x0: torch.Tensor, y0: torch.Tensor, x1: torch.Tensor, y1: torch.Tensor) -> torch.Tensor:
+        dx = x1 - x0
+        dy = y1 - y0
+        return ((dy > 0.0) | ((dy == 0.0) & (dx < 0.0))).to(torch.float32)
+
+    packed = torch.stack(
+        [
+            ax, ay, bx, by, cx, cy, inv_area,
+            qa, qb, qc,
+            va[:, 2] * qa, vb[:, 2] * qb, vc[:, 2] * qc,
+            _top(bx, by, cx, cy), _top(cx, cy, ax, ay), _top(ax, ay, bx, by),
+        ],
+        dim=-1,
+    )
+    return packed.contiguous()
+
+
+def _screen_grad_to_clip_grad(
+    pos: torch.Tensor, tri: torch.Tensor, d_tri_screen: torch.Tensor, H: int, W: int
+) -> torch.Tensor:
+    """Convert [T, 16] screen-space grads (ax,ay,bx,by,cx,cy,qa,qb,qc) into clip-space [V, 4] on NPU."""
+    g_pos = torch.zeros_like(pos)
+    for k in range(3):
+        vi = tri[:, k]
+        v = pos[vi]
+        inv_w = 1.0 / v[:, 3]
+        inv_w2 = inv_w * inv_w
+        gsx = d_tri_screen[:, 2 * k + 0]
+        gsy = d_tri_screen[:, 2 * k + 1]
+        gq = d_tri_screen[:, 6 + k]
+        gx = gsx * (W * 0.5) * inv_w
+        gy = gsy * (H * 0.5) * inv_w
+        gw = -gsx * (W * 0.5 * v[:, 0]) * inv_w2 - gsy * (H * 0.5 * v[:, 1]) * inv_w2 - gq * inv_w2
+        g_pos.index_add_(0, vi, torch.stack([gx, gy, torch.zeros_like(gx), gw], dim=-1))
+    return g_pos
+
+
+class _RasterizeFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, pos: torch.Tensor, tri: torch.Tensor, H: int, W: int, block_dim: int, enable_cull: bool):
+        tri_i64 = tri.to(torch.int64)
+        packed = _pack_triangles(pos.detach(), tri_i64, H, W)
+        gx, gy = _get_pixel_grid(H, W, pos.device)
+        rast_soa = _C.rasterize_fwd(packed, gx, gy, H, W, block_dim, enable_cull)
+        ctx.save_for_backward(pos, tri_i64, packed, rast_soa)
+        ctx.H, ctx.W, ctx.block_dim = H, W, block_dim
+        return rast_soa
+
+    @staticmethod
+    def backward(ctx, grad_rast_soa: torch.Tensor):
+        pos, tri_i64, packed, rast_soa = ctx.saved_tensors
+        H, W, block_dim = ctx.H, ctx.W, ctx.block_dim
+        gx, gy = _get_pixel_grid(H, W, pos.device)
+        d_rast_uv = grad_rast_soa[:2].contiguous()
+        d_tri_screen = _C.rasterize_bwd(packed, gx, gy, rast_soa, d_rast_uv, H, W, block_dim)
+        g_pos = _screen_grad_to_clip_grad(pos, tri_i64, d_tri_screen, H, W)
+        return g_pos, None, None, None, None, None
+
+
+class _InterpolateFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, attr: torch.Tensor, rast_soa: torch.Tensor, tri: torch.Tensor, H: int, W: int, block_dim: int):
+        tri_i64 = tri.to(torch.int64)
+        num_tris = tri_i64.shape[0]
+        tri_attr = torch.zeros((num_tris, 16), device=attr.device, dtype=torch.float32)
+        tri_attr[:, 0:3] = attr[tri_i64[:, 0]]
+        tri_attr[:, 3:6] = attr[tri_i64[:, 1]]
+        tri_attr[:, 6:9] = attr[tri_i64[:, 2]]
+        img_soa = _C.interpolate_fwd(rast_soa.contiguous(), tri_attr, H, W, block_dim)
+        ctx.save_for_backward(attr, rast_soa, tri_i64, tri_attr)
+        ctx.H, ctx.W, ctx.block_dim = H, W, block_dim
+        return img_soa
+
+    @staticmethod
+    def backward(ctx, grad_img_soa: torch.Tensor):
+        attr, rast_soa, tri_i64, tri_attr = ctx.saved_tensors
+        H, W, block_dim = ctx.H, ctx.W, ctx.block_dim
+        d_tri_attr, d_rast_uv = _C.interpolate_bwd(
+            rast_soa.contiguous(), grad_img_soa.contiguous(), tri_attr, H, W, block_dim
+        )
+        g_attr = torch.zeros_like(attr)
+        g_attr.index_add_(0, tri_i64[:, 0], d_tri_attr[:, 0:3])
+        g_attr.index_add_(0, tri_i64[:, 1], d_tri_attr[:, 3:6])
+        g_attr.index_add_(0, tri_i64[:, 2], d_tri_attr[:, 6:9])
+        g_rast = torch.zeros_like(rast_soa)
+        g_rast[:2] = d_rast_uv
+        return g_attr, g_rast, None, None, None, None
+
+
+class _AntialiasFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        img_soa: torch.Tensor,
+        rast_soa: torch.Tensor,
+        pos: torch.Tensor,
+        tri: torch.Tensor,
+        H: int,
+        W: int,
+        block_dim: int,
+    ):
+        tri_i64 = tri.to(torch.int64)
+        packed = _pack_triangles(pos.detach(), tri_i64, H, W)
+        out_soa = _C.antialias_fwd(img_soa.contiguous(), rast_soa.contiguous(), packed, H, W, block_dim)
+        ctx.save_for_backward(img_soa, rast_soa, pos, tri_i64, packed)
+        ctx.H, ctx.W, ctx.block_dim = H, W, block_dim
+        return out_soa
+
+    @staticmethod
+    def backward(ctx, grad_out_soa: torch.Tensor):
+        img_soa, rast_soa, pos, tri_i64, packed = ctx.saved_tensors
+        H, W, block_dim = ctx.H, ctx.W, ctx.block_dim
+        d_img_soa, d_tri_screen = _C.antialias_bwd(
+            grad_out_soa.contiguous(), img_soa.contiguous(), rast_soa.contiguous(), packed, H, W, block_dim
+        )
+        g_pos_aa = _screen_grad_to_clip_grad(pos, tri_i64, d_tri_screen, H, W)
+        return d_img_soa, None, g_pos_aa, None, None, None, None
+
+
+def rasterize(
+    pos: torch.Tensor,
+    tri: torch.Tensor,
+    resolution: Tuple[int, int],
+    block_dim: int = 32,
+    enable_cull: bool = True,
+) -> torch.Tensor:
+    H, W = int(resolution[0]), int(resolution[1])
+    return _RasterizeFn.apply(pos, tri, H, W, block_dim, enable_cull)
+
+
+def interpolate(
+    attr: torch.Tensor,
+    rast_soa: torch.Tensor,
+    tri: torch.Tensor,
+    resolution: Tuple[int, int],
+    block_dim: int = 32,
+) -> torch.Tensor:
+    H, W = int(resolution[0]), int(resolution[1])
+    return _InterpolateFn.apply(attr, rast_soa, tri, H, W, block_dim)
+
+
+def antialias(
+    img_soa: torch.Tensor,
+    rast_soa: torch.Tensor,
+    pos: torch.Tensor,
+    tri: torch.Tensor,
+    resolution: Tuple[int, int],
+    block_dim: int = 32,
+) -> torch.Tensor:
+    H, W = int(resolution[0]), int(resolution[1])
+    return _AntialiasFn.apply(img_soa, rast_soa, pos, tri, H, W, block_dim)
+
+
+__all__ = ["rasterize", "interpolate", "antialias"]

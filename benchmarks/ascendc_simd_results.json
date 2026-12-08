@@ -1,0 +1,87 @@
+{
+  "implementation": "pure_cpp_ascendc",
+  "python_in_hot_path": false,
+  "soc_name": "Ascend910_9362",
+  "block_dim": 32,
+  "parity_checks": [
+    {
+      "name": "perspective_16",
+      "scalar_status": "PASS",
+      "scalar_id_mismatches": 0,
+      "scalar_max_abs_error": 1e-07,
+      "simd_status": "PASS",
+      "simd_covered_pixels": 49,
+      "simd_id_mismatches": 0,
+      "simd_max_abs_error": 6e-08
+    },
+    {
+      "name": "overlap_32",
+      "scalar_status": "PASS",
+      "scalar_id_mismatches": 0,
+      "scalar_max_abs_error": 1e-07,
+      "simd_status": "PASS",
+      "simd_covered_pixels": 201,
+      "simd_id_mismatches": 0,
+      "simd_max_abs_error": 1e-07
+    }
+  ],
+  "benchmarks": [
+    {
+      "resolution": 16,
+      "scalar_median_ms": 0.023321,
+      "scalar_min_ms": 0.01884,
+      "simd_median_ms": 0.022451,
+      "simd_min_ms": 0.01951,
+      "simd_speedup": 1.03875106
+    },
+    {
+      "resolution": 32,
+      "scalar_median_ms": 0.021841,
+      "scalar_min_ms": 0.02003,
+      "simd_median_ms": 0.02276,
+      "simd_min_ms": 0.01858,
+      "simd_speedup": 0.95962214
+    },
+    {
+      "resolution": 64,
+      "scalar_median_ms": 0.03907,
+      "scalar_min_ms": 0.034451,
+      "simd_median_ms": 0.0237,
+      "simd_min_ms": 0.018571,
+      "simd_speedup": 1.64852321
+    },
+    {
+      "resolution": 128,
+      "scalar_median_ms": 0.095782,
+      "scalar_min_ms": 0.094581,
+      "simd_median_ms": 0.02382,
+      "simd_min_ms": 0.01976,
+      "simd_speedup": 4.02107473
+    },
+    {
+      "resolution": 256,
+      "scalar_median_ms": 0.321765,
+      "scalar_min_ms": 0.319775,
+      "simd_median_ms": 0.02655,
+      "simd_min_ms": 0.022361,
+      "simd_speedup": 12.11920904
+    },
+    {
+      "resolution": 512,
+      "scalar_median_ms": 1.22089,
+      "scalar_min_ms": 1.218959,
+      "simd_median_ms": 0.044821,
+      "simd_min_ms": 0.0379,
+      "simd_speedup": 27.23924053
+    },
+    {
+      "resolution": 1024,
+      "scalar_median_ms": 4.815956,
+      "scalar_min_ms": 4.813736,
+      "simd_median_ms": 0.111042,
+      "simd_min_ms": 0.109742,
+      "simd_speedup": 43.3705805
+    }
+  ],
+  "status": "PASS"
+}
