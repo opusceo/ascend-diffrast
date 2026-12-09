@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ascend_diffrast"
-version = "0.2.0"
+version = "0.2.1"
 description = "Pure Ascend C AI Vector SIMD differentiable rasterization for Ascend 910C + torch_npu"
 readme = "README.md"
 license = "Apache-2.0"

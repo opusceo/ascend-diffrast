@@ -3,10 +3,14 @@
 All notable changes to `ascend-diffrast` are documented here.
 Quantitative claims cite a file in this package.
 
-## Unreleased (v0.2.1 candidate)
+## v0.2.1 — 2026-12-09
 
 ### Fixed
 - Source distribution (`python -m build --sdist`) now includes `CMakeLists.txt`, Ascend C / C++ kernel sources, `python/ascend_diffrast_ext.cpp`, `python/fused_pipeline.hpp`, tests, demos, assets and sanitized benchmark JSON via `MANIFEST.in`. Previously the sdist only shipped the pure-Python package files and could not be built from the archive alone.
+
+### Verification
+- 6/6 C++ CPU tests PASS from the unpacked sdist on an offline box (2026-12-09).
+- Full install / NPU build on Ascend 910C from this sdist was **not** re-verified.
 
 ## v0.2.0 (2026-12)
 
