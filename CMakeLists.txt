@@ -18,9 +18,14 @@ include(${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/tikcpp/ascendc_kernel_cmake/as
 ascendc_library(rasterize_kernels STATIC
     rasterize_kernel.cpp
     rasterize_simd_kernel.cpp
+    rasterize_simd_binned_kernel.cpp
     rasterize_backward_kernel.cpp
     interpolate_simd_kernel.cpp
     antialias_simd_kernel.cpp
+    antialias_sparse_kernel.cpp
+    binning_lockfree_kernel.cpp
+    texture_simd_kernel.cpp
+    texture_texel_binned_kernel.cpp
 )
 set_target_properties(rasterize_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -29,6 +34,14 @@ add_executable(diffrast_bench
 )
 
 target_link_libraries(diffrast_bench PRIVATE
+    rasterize_kernels
+)
+
+add_executable(bench_v02
+    bench_v02.cpp
+)
+
+target_link_libraries(bench_v02 PRIVATE
     rasterize_kernels
 )
 

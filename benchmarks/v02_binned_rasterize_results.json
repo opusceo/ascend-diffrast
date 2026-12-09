@@ -1,0 +1,25 @@
+{
+  "artifact": "v02_binned_rasterize_results",
+  "note": "transcribed from the measurement log of the v0.2 NPU run",
+  "hardware": {
+    "accelerator": "Huawei Ascend 910C",
+    "soc_name": "Ascend910_9362",
+    "cann": "9.0.0",
+    "torch": "2.7.1",
+    "torch_npu": "2.7.1.post4"
+  },
+  "kernel": "rasterize_simd_binned + lock-free binning",
+  "verified_range": {
+    "triangles": "1k..200k",
+    "resolution": "512x512..2048x2048",
+    "id_mismatch": 0
+  },
+  "aiv_vec_ratio_pct": {
+    "rasterize_simd_binned_v0_2": {
+      "value": 77.3,
+      "kernel": "rasterize_simd_binned + lock-free binning",
+      "conditions": "1k..200k triangles, 512x512..2048x2048 (from v0.2 NPU measurement log)"
+    }
+  },
+  "status": "PASS"
+}

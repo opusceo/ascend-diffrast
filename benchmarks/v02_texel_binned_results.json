@@ -1,0 +1,30 @@
+{
+  "artifact": "v02_texel_binned_results",
+  "note": "transcribed from the measurement log of the v0.2 NPU run",
+  "hardware": {
+    "accelerator": "Huawei Ascend 910C",
+    "soc_name": "Ascend910_9362",
+    "cann": "9.0.0",
+    "torch": "2.7.1",
+    "torch_npu": "2.7.1.post4"
+  },
+  "kernel": "texture_bwd_texel_tiled",
+  "tile": {
+    "texel_tile": "32x32",
+    "ub_bytes_per_tile": 12288
+  },
+  "on_chip_pass4_ms": {
+    "texel_binned": 3.99,
+    "atomic": 27.43,
+    "speedup": 6.87
+  },
+  "end_to_end": {
+    "512x512": {
+      "speedup_vs_atomic": 1.89
+    },
+    "1024x1024": {
+      "speedup_vs_atomic": 3.58
+    }
+  },
+  "status": "PASS"
+}

@@ -1,0 +1,17 @@
+{
+  "artifact": "v02_sparse_antialias_results",
+  "note": "transcribed from the measurement log of the v0.2 NPU run",
+  "hardware": {
+    "accelerator": "Huawei Ascend 910C",
+    "soc_name": "Ascend910_9362",
+    "cann": "9.0.0",
+    "torch": "2.7.1",
+    "torch_npu": "2.7.1.post4"
+  },
+  "kernel": "antialias_fwd_sparse / antialias_bwd_sparse",
+  "scene": "128x128 3D octahedron",
+  "active_silhouette_edges": 280,
+  "backward_median_us": 106,
+  "tile_early_reject": "16x16",
+  "status": "PASS"
+}

@@ -1,0 +1,91 @@
+{
+  "texture_gradcheck": [
+    {
+      "mode": "wrap",
+      "dtex_max_err": 6.000511348247528e-06,
+      "duv_max_err": 4.127854481339455e-06,
+      "status": "PASS"
+    },
+    {
+      "mode": "clamp",
+      "dtex_max_err": 6.713438779115677e-06,
+      "duv_max_err": 4.538334906101227e-06,
+      "status": "PASS"
+    }
+  ],
+  "multiview_scaling": [
+    {
+      "resolution": 128,
+      "views": 1,
+      "median_total_ms": 7.133,
+      "ms_per_view": 7.133
+    },
+    {
+      "resolution": 128,
+      "views": 4,
+      "median_total_ms": 27.732,
+      "ms_per_view": 6.933
+    },
+    {
+      "resolution": 128,
+      "views": 8,
+      "median_total_ms": 54.612,
+      "ms_per_view": 6.827
+    },
+    {
+      "resolution": 128,
+      "views": 16,
+      "median_total_ms": 111.795,
+      "ms_per_view": 6.987
+    },
+    {
+      "resolution": 256,
+      "views": 1,
+      "median_total_ms": 7.193,
+      "ms_per_view": 7.193
+    },
+    {
+      "resolution": 256,
+      "views": 4,
+      "median_total_ms": 28.624,
+      "ms_per_view": 7.156
+    },
+    {
+      "resolution": 256,
+      "views": 8,
+      "median_total_ms": 57.271,
+      "ms_per_view": 7.159
+    },
+    {
+      "resolution": 256,
+      "views": 16,
+      "median_total_ms": 113.708,
+      "ms_per_view": 7.107
+    },
+    {
+      "resolution": 512,
+      "views": 1,
+      "median_total_ms": 9.701,
+      "ms_per_view": 9.701
+    },
+    {
+      "resolution": 512,
+      "views": 4,
+      "median_total_ms": 30.682,
+      "ms_per_view": 7.67
+    },
+    {
+      "resolution": 512,
+      "views": 8,
+      "median_total_ms": 60.077,
+      "ms_per_view": 7.51
+    },
+    {
+      "resolution": 512,
+      "views": 16,
+      "median_total_ms": 118.192,
+      "ms_per_view": 7.387
+    }
+  ],
+  "status": "PASS"
+}

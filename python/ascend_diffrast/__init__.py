@@ -1,5 +1,7 @@
 """PyTorch + torch_npu autograd wrapper around pure Ascend C SIMD kernels."""
 
+__version__ = "0.2.0"
+
 from __future__ import annotations
 
 from typing import Tuple
@@ -200,4 +202,16 @@ def antialias(
     return _AntialiasFn.apply(img_soa, rast_soa, pos, tri, H, W, block_dim)
 
 
-__all__ = ["rasterize", "interpolate", "antialias"]
+from .fused import FusedRenderFunction, RenderWorkspace, fused_render  # noqa: E402
+from .texture import texture  # noqa: E402
+
+__all__ = [
+    "rasterize",
+    "interpolate",
+    "antialias",
+    "texture",
+    "RenderWorkspace",
+    "FusedRenderFunction",
+    "fused_render",
+    "__version__",
+]

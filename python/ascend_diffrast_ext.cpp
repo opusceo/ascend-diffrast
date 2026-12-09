@@ -7,6 +7,7 @@
 
 #include <torch/extension.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
+#include "fused_pipeline.hpp"
 
 namespace py = pybind11;
 
@@ -80,6 +81,32 @@ extern void antialias_bwd_simd_do(
     uint32_t H,
     uint32_t W,
     uint32_t numTris);
+
+extern "C" void launch_texture_fwd_simd(
+    void* stream,
+    uint32_t blockDim,
+    uint8_t* tex_gm,
+    uint8_t* uv_gm,
+    uint8_t* tri_id_gm,
+    uint8_t* out_gm,
+    int32_t Th,
+    int32_t Tw,
+    int32_t N,
+    int32_t boundary_mode);
+
+extern "C" void launch_texture_bwd_simd(
+    void* stream,
+    uint32_t blockDim,
+    uint8_t* tex_gm,
+    uint8_t* uv_gm,
+    uint8_t* tri_id_gm,
+    uint8_t* d_out_gm,
+    uint8_t* d_tex_gm,
+    uint8_t* d_uv_gm,
+    int32_t Th,
+    int32_t Tw,
+    int32_t N,
+    int32_t boundary_mode);
 
 static inline void check_npu_fp32(const torch::Tensor& t, const char* name) {
     TORCH_CHECK(t.device().type() == c10::DeviceType::PrivateUse1, name, " must be on NPU (PrivateUse1)");
@@ -226,6 +253,60 @@ static std::tuple<torch::Tensor, torch::Tensor> py_antialias_bwd(
     return std::make_tuple(dImgSoA, partialTri.sum(0));
 }
 
+static torch::Tensor py_texture_fwd(
+    const torch::Tensor& texSoA,
+    const torch::Tensor& uvSoA,
+    const torch::Tensor& triId,
+    int32_t boundaryMode,
+    uint32_t blockDim) {
+    check_npu_fp32(texSoA, "texSoA");
+    check_npu_fp32(uvSoA, "uvSoA");
+    TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
+                triId.is_contiguous() && triId.scalar_type() == torch::kInt32,
+                "triId must be contiguous int32 on NPU");
+    TORCH_CHECK(texSoA.dim() == 3 && texSoA.size(0) == 3, "texSoA must have shape [3, Th, Tw]");
+    TORCH_CHECK(uvSoA.dim() == 2 && uvSoA.size(0) == 2, "uvSoA must have shape [2, N]");
+    int32_t Th = static_cast<int32_t>(texSoA.size(1));
+    int32_t Tw = static_cast<int32_t>(texSoA.size(2));
+    int32_t N = static_cast<int32_t>(uvSoA.size(1));
+    TORCH_CHECK(triId.numel() == N, "triId length must match N");
+
+    auto outSoA = torch::empty({3, N}, texSoA.options());
+    void* stream = current_npu_stream(texSoA);
+    launch_texture_fwd_simd(
+        stream, blockDim,
+        ptr_u8(texSoA), ptr_u8(uvSoA), reinterpret_cast<uint8_t*>(triId.data_ptr<int32_t>()),
+        ptr_u8(outSoA), Th, Tw, N, boundaryMode);
+    return outSoA;
+}
+
+static std::tuple<torch::Tensor, torch::Tensor> py_texture_bwd(
+    const torch::Tensor& texSoA,
+    const torch::Tensor& uvSoA,
+    const torch::Tensor& triId,
+    const torch::Tensor& dOutSoA,
+    int32_t boundaryMode,
+    uint32_t blockDim) {
+    check_npu_fp32(texSoA, "texSoA");
+    check_npu_fp32(uvSoA, "uvSoA");
+    check_npu_fp32(dOutSoA, "dOutSoA");
+    TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
+                triId.is_contiguous() && triId.scalar_type() == torch::kInt32,
+                "triId must be contiguous int32 on NPU");
+    int32_t Th = static_cast<int32_t>(texSoA.size(1));
+    int32_t Tw = static_cast<int32_t>(texSoA.size(2));
+    int32_t N = static_cast<int32_t>(uvSoA.size(1));
+
+    auto dTexSoA = torch::zeros({3, Th, Tw}, texSoA.options());
+    auto dUvSoA = torch::empty({2, N}, texSoA.options());
+    void* stream = current_npu_stream(texSoA);
+    launch_texture_bwd_simd(
+        stream, blockDim,
+        ptr_u8(texSoA), ptr_u8(uvSoA), reinterpret_cast<uint8_t*>(triId.data_ptr<int32_t>()),
+        ptr_u8(dOutSoA), ptr_u8(dTexSoA), ptr_u8(dUvSoA), Th, Tw, N, boundaryMode);
+    return std::make_tuple(dTexSoA, dUvSoA);
+}
+
 PYBIND11_MODULE(_ascend_diffrast_c, m) {
     m.doc() = "Zero-copy Ascend C SIMD differentiable rasterization kernels for Ascend 910C + torch_npu";
     m.def("rasterize_fwd", &py_rasterize_fwd, "Ascend C SIMD rasterize forward");
@@ -234,4 +315,24 @@ PYBIND11_MODULE(_ascend_diffrast_c, m) {
     m.def("interpolate_bwd", &py_interpolate_bwd, "Ascend C SIMD interpolate backward");
     m.def("antialias_fwd", &py_antialias_fwd, "Ascend C SIMD antialias forward");
     m.def("antialias_bwd", &py_antialias_bwd, "Ascend C SIMD antialias backward");
+    m.def("texture_fwd", &py_texture_fwd, "Ascend C SIMD bilinear texture forward");
+    m.def("texture_bwd", &py_texture_bwd, "Ascend C SIMD bilinear texture backward");
+
+    py::class_<RenderWorkspace>(m, "RenderWorkspace")
+        .def(py::init<uint32_t, uint32_t, uint32_t, uint32_t, torch::Device>(),
+             py::arg("H"), py::arg("W"), py::arg("num_tris"), py::arg("block_dim"), py::arg("device"))
+        .def(py::init<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, torch::Device>(),
+             py::arg("B"), py::arg("H"), py::arg("W"), py::arg("num_tris"), py::arg("block_dim"), py::arg("device"))
+        .def_readonly("B", &RenderWorkspace::B)
+        .def_readonly("H", &RenderWorkspace::H)
+        .def_readonly("W", &RenderWorkspace::W)
+        .def_readonly("num_tris", &RenderWorkspace::numTris)
+        .def_readonly("block_dim", &RenderWorkspace::blockDim);
+
+    m.def("fused_render_fwd", &fused_render_fwd,
+          py::arg("ws"), py::arg("tri_params"), py::arg("tri_attr"), py::arg("enable_cull") = true,
+          "Fused rasterize + interpolate + antialias forward using persistent RenderWorkspace");
+    m.def("fused_render_bwd", &fused_render_bwd,
+          py::arg("ws"), py::arg("grad_out_soa"), py::arg("tri_params"), py::arg("tri_attr"),
+          "Fused antialias + interpolate + rasterize backward using persistent RenderWorkspace");
 }

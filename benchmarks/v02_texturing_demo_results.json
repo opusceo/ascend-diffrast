@@ -1,0 +1,18 @@
+{
+  "views": 8,
+  "resolution": [
+    128,
+    128
+  ],
+  "tex_resolution": [
+    64,
+    64
+  ],
+  "steps": 80,
+  "initial_loss": 0.008478490635752678,
+  "final_loss": 9.959759381672484e-07,
+  "loss_drop_x": 8512.7,
+  "psnr_db": 60.02,
+  "elapsed_s": 3.339,
+  "status": "PASS"
+}

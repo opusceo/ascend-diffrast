@@ -1,0 +1,26 @@
+{
+  "resolution": [
+    128,
+    128
+  ],
+  "steps": 100,
+  "mode_a_baseline": {
+    "status": "PASS",
+    "median_step_ms": 7.0808,
+    "final_loss": 2.6696008717408404e-05,
+    "max_ndc_vertex_err": 0.18010440468788147
+  },
+  "mode_b_fused_workspace": {
+    "status": "PASS",
+    "median_step_ms": 4.3852,
+    "final_loss": 2.6693542167777196e-05,
+    "max_ndc_vertex_err": 0.18010440468788147
+  },
+  "mode_c_npugraph": {
+    "status": "PASS",
+    "median_step_ms": 0.8995,
+    "final_loss": 6.969548121560365e-05,
+    "max_ndc_vertex_err": 0.18010348081588745
+  },
+  "parity_loss_diff_ab": 2.4665496312081814e-09
+}
