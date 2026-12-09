@@ -7,12 +7,14 @@ name = "ascend_diffrast"
 version = "0.2.0"
 description = "Pure Ascend C AI Vector SIMD differentiable rasterization for Ascend 910C + torch_npu"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 authors = [{ name = "Erik Hošek" }]
 
 [tool.setuptools]
 package-dir = {"" = "python"}
+include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["python"]

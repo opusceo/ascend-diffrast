@@ -1,0 +1,29 @@
+# Source distribution must include Ascend C / CMake sources used by setup.py CMakeBuildExt.
+include CMakeLists.txt
+include LICENSE
+include NOTICE
+include README.md
+include README_zh.md
+include CHANGELOG.md
+include setup.py
+include pyproject.toml
+include .gitignore
+
+# Root Ascend C / C++ kernels and benches
+include *.cpp
+
+# Python package, pybind extension and fused C++ headers
+recursive-include python *.py *.cpp *.hpp
+
+# Offline CPU tests, demos, assets, docs and sanitized benchmark JSON
+graft tests
+graft demos
+graft assets
+graft docs
+graft benchmarks
+
+global-exclude *.py[cod] *.so *.o *.a *~ .DS_Store
+global-exclude __pycache__ *.egg-info
+prune build
+prune build_py
+prune dist

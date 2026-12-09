@@ -3,6 +3,11 @@
 All notable changes to `ascend-diffrast` are documented here.
 Quantitative claims cite a file in this package.
 
+## Unreleased (v0.2.1 candidate)
+
+### Fixed
+- Source distribution (`python -m build --sdist`) now includes `CMakeLists.txt`, Ascend C / C++ kernel sources, `python/ascend_diffrast_ext.cpp`, `python/fused_pipeline.hpp`, tests, demos, assets and sanitized benchmark JSON via `MANIFEST.in`. Previously the sdist only shipped the pure-Python package files and could not be built from the archive alone.
+
 ## v0.2.0 (2026-12)
 
 Hardware for NPU JSON artifacts: Huawei Ascend 910C (`Ascend910_9362`), CANN 9.0.0,
