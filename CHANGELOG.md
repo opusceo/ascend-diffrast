@@ -3,7 +3,20 @@
 All notable changes to `ascend-diffrast` are documented here.
 Quantitative claims cite a file in this package.
 
+## v0.2.2 — 2026-12-09
+
+### Fixed
+- `python/ascend_diffrast/__init__.py`: move `from __future__ import annotations` to immediately after the module docstring. In v0.2.1 `__version__` was placed before the future import, so `import ascend_diffrast` raised `SyntaxError` after a successful build from the sdist.
+- `pyproject.toml`: use `license = {text = "Apache-2.0"}` (PEP 621 table form) instead of the SPDX string + `license-files` fields that need setuptools>=77. Builds with the Ascend 910C default setuptools **65.5.0** under `--no-build-isolation` again.
+
+### Verification
+- Offline box: 6/6 C++ CPU tests PASS from the unpacked sdist; packaging check (`scripts/check_sdist_packaging.py`) PASS; sdist metadata accepted by setuptools 65.5.0 (Python 3.11) up to the CMake/CANN step.
+- Ascend 910C (`Ascend910_9362`, CANN 9.0.0, torch 2.7.1, torch_npu 2.7.1.post4): ephemeral venv with setuptools **65.5.0**, `pip install --no-build-isolation --no-deps` from `ascend_diffrast-0.2.2.tar.gz` succeeded; `import ascend_diffrast` OK (`__version__ == 0.2.2`).
+- Shipped NPU scripts from the installed package: `tests/test_torch_npu_e2e.py` status **PASS** (incl. `gradcheck_64` PASS); `tests/test_v02_npu_suite.py` status **PASS** (texture gradcheck wrap+clamp PASS). No skips.
+
 ## v0.2.1 — 2026-12-09
+
+> **Broken sdist.** After install, `import ascend_diffrast` raises `SyntaxError` (`from __future__` not at file start). Metadata also fails on setuptools 65.5.0. Use **v0.2.2**.
 
 ### Fixed
 - Source distribution (`python -m build --sdist`) now includes `CMakeLists.txt`, Ascend C / C++ kernel sources, `python/ascend_diffrast_ext.cpp`, `python/fused_pipeline.hpp`, tests, demos, assets and sanitized benchmark JSON via `MANIFEST.in`. Previously the sdist only shipped the pure-Python package files and could not be built from the archive alone.

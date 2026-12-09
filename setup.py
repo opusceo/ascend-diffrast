@@ -46,7 +46,7 @@ class CMakeBuildExt(build_ext):
 
 setup(
     name="ascend_diffrast",
-    version="0.2.1",
+    version="0.2.2",
     description="Pure Ascend C AI Vector SIMD differentiable rasterization for Ascend 910C + torch_npu",
     package_dir={"": "python"},
     packages=find_packages(where="python"),

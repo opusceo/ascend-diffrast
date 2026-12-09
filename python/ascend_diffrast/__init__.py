@@ -1,8 +1,8 @@
 """PyTorch + torch_npu autograd wrapper around pure Ascend C SIMD kernels."""
 
-__version__ = "0.2.1"
-
 from __future__ import annotations
+
+__version__ = "0.2.2"
 
 from typing import Tuple
 

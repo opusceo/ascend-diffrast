@@ -21,6 +21,7 @@ graft demos
 graft assets
 graft docs
 graft benchmarks
+graft scripts
 
 global-exclude *.py[cod] *.so *.o *.a *~ .DS_Store
 global-exclude __pycache__ *.egg-info
