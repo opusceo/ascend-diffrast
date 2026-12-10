@@ -1,8 +1,10 @@
-# ascend-diffrast (`v0.2.0`)
+# ascend-diffrast
 
 ![ascend-diffrast 3D opt_pos demo](assets/opt_pos_demo.gif)
 
 **[English](README.md) | [中文](README_zh.md)**
+
+**推荐安装：[v0.2.2 发布页](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.2.2) · [下载源码包](https://github.com/opusceo/ascend-diffrast/releases/download/v0.2.2/ascend_diffrast-0.2.2.tar.gz)。** 请勿使用 v0.2.1，其源码包安装后无法导入。
 
 ---
 
@@ -60,9 +62,18 @@ img.mean().backward()  # 在 NPU 上自动计算 dL/dpos (rasterize + antialias)
 
 ### 编译与安装
 
+请在上述已验证的昇腾环境中安装 v0.2.2 源码包。安装时会编译原生扩展，请先安装 CANN 工具链、PyTorch 和 `torch_npu`。
+
 ```bash
-source ${ASCEND_HOME_PATH}/set_env.sh
-pip install -e . --no-build-isolation --no-deps
+source "${ASCEND_HOME_PATH}/set_env.sh"
+python -m pip install --no-build-isolation --no-deps https://github.com/opusceo/ascend-diffrast/releases/download/v0.2.2/ascend_diffrast-0.2.2.tar.gz
+python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.2.2
+```
+
+从本地检出的源码进行开发时，先加载 CANN 环境，再运行：
+
+```bash
+python -m pip install -e . --no-build-isolation --no-deps
 python tests/test_torch_npu_e2e.py
 ```
 
