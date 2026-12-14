@@ -41,7 +41,7 @@ Hardware: Huawei Ascend 910C (`Ascend910_9362`, 32 AI Vector Cores), CANN 9.0.0,
 
 #### Mipmap & Trilinear Speedup on Ascend 910C (Before vs. Final `v0.3.0`)
 
-| Resolution | Operation | `[redacted]` Baseline | Final `v0.3.0` | Speedup |
+| Resolution | Operation | Pre-opt Baseline | Final `v0.3.0` | Speedup |
 |---|---|---:|---:|---:|
 | **`128×128`** | `pyramid` / `pipeline` | `6.562` / `7.559 ms` | **`0.289`** / **`1.026 ms`** | **`22.71×`** / **`7.37×`** |
 | **`256×256`** | `pyramid` / `pipeline` | `7.483` / `12.392 ms` | **`0.474`** / **`3.132 ms`** | **`15.79×`** / **`3.96×`** |
@@ -113,7 +113,7 @@ python -m unittest discover -s tests -p "test_*_npu.py" -v                  # 20
 - **`v0.2.0`:** Added `dr.texture` bilinear sampling (`WRAP`/`CLAMP`), zero-atomic texel-binned backward (`32×32` tiles, `6.87×` Pass 4 speedup), lock-free tile binning (`1k..200k` tris, `0` ID mismatches), sparse silhouette antialiasing (`106 µs` bwd), `RenderWorkspace` / `FusedRenderFunction`, `rast_db`, AABB near-plane clipping, and multi-view support.
 - **`v0.1.0`:** Initial clean-room Ascend C SIMD `rasterize` (`43.4×` e2e vs. scalar), `interpolate`, silhouette `antialias`, CPU FP64 oracle, and zero-copy `pybind11` + `torch_npu` extension.
 
-*Full benchmark JSON artifacts are in [`benchmarks/`](benchmarks/) and detailed `v0.3.0` reports are in `research/V03-FINAL.md` and `research/V03-STRESS-BASELINE.md`.*
+*Sanitized benchmark JSON artifacts are stored in [`benchmarks/`](benchmarks/); full `v0.3.0` release metrics and verification notes are summarized in [`CHANGELOG.md`](CHANGELOG.md).*
 
 ---
 

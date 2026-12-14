@@ -21,7 +21,7 @@ Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`, 32 AI V
 
 ### Measured on Ascend 910C (3 independent processes, median ms)
 - **Hybrid autopilot (R01, T3 `128×128`, 100 steps incl. Adam):** **`1.047 ms/step`** vs eager **`7.329 ms/step`** (**`7.00×`** speedup, **`0.0`** max relative error vs eager across all 3 runs and 300-step check).
-- **Mipmap + trilinear optimization (vs `[redacted]` baseline):**
+- **Mipmap + trilinear optimization (pre-optimization vs. final `v0.3.0`):**
   - `128×128`: `pyramid` **`6.562 → 0.289 ms`** (**`22.71×`**), `pipeline` **`7.559 → 1.026 ms`** (**`7.37×`**)
   - `256×256`: `pyramid` **`7.483 → 0.474 ms`** (**`15.79×`**), `pipeline` **`12.392 → 3.132 ms`** (**`3.96×`**)
   - `512×512`: `pyramid` **`12.318 → 1.605 ms`** (**`7.67×`**), `sample` **`12.741 → 9.237 ms`** (**`1.38×`**), `pipeline` **`25.040 → 11.093 ms`** (**`2.26×`**)
