@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 from typing import Tuple
 
@@ -47,7 +47,9 @@ def _pack_triangles(pos: torch.Tensor, tri: torch.Tensor, H: int, W: int) -> tor
     cx = (vc[:, 0] * qc + 1.0) * (W * 0.5)
     cy = (vc[:, 1] * qc + 1.0) * (H * 0.5)
     area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    inv_area = 1.0 / area
+    valid = area.abs() > 1e-12
+    safe_area = torch.where(valid, area, torch.ones_like(area))
+    inv_area = torch.where(valid, 1.0 / safe_area, torch.zeros_like(area))
 
     def _top(x0: torch.Tensor, y0: torch.Tensor, x1: torch.Tensor, y1: torch.Tensor) -> torch.Tensor:
         dx = x1 - x0
@@ -204,12 +206,38 @@ def antialias(
 
 from .fused import FusedRenderFunction, RenderWorkspace, fused_render  # noqa: E402
 from .texture import texture  # noqa: E402
+from .autopilot import hybrid_autopilot
+from .mipmap import (  # noqa: E402
+    CLAMP,
+    WRAP,
+    MipmapUnavailableError,
+    build_mipmap_pyramid,
+    mipmap_level,
+    mipmap_level_backward,
+    pullback_mipmap_pyramid,
+    trilinear_backward,
+    trilinear_forward,
+    trilinear_texture,
+    interpolate_trilinear,
+)
 
 __all__ = [
     "rasterize",
     "interpolate",
     "antialias",
     "texture",
+    "WRAP",
+    "CLAMP",
+    "mipmap_level",
+    "mipmap_level_backward",
+    "build_mipmap_pyramid",
+    "pullback_mipmap_pyramid",
+    "trilinear_forward",
+    "trilinear_backward",
+    "trilinear_texture",
+    "interpolate_trilinear",
+    "hybrid_autopilot",
+    "MipmapUnavailableError",
     "RenderWorkspace",
     "FusedRenderFunction",
     "fused_render",

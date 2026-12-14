@@ -26,6 +26,10 @@ ascendc_library(rasterize_kernels STATIC
     binning_lockfree_kernel.cpp
     texture_simd_kernel.cpp
     texture_texel_binned_kernel.cpp
+    mipmap_area_kernel.cpp
+    mipmap_area_backward_kernel.cpp
+    trilinear_forward_kernel.cpp
+    trilinear_backward_kernel.cpp
 )
 set_target_properties(rasterize_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -43,6 +47,26 @@ add_executable(bench_v02
 
 target_link_libraries(bench_v02 PRIVATE
     rasterize_kernels
+)
+
+# V03-NATIVE-01: an NPU benchmark that is prepared but must not be run without
+# an owner-approved NPU allocation.
+add_executable(bench_mipmap
+    bench_mipmap.cpp
+)
+
+target_link_libraries(bench_mipmap PRIVATE
+    rasterize_kernels
+)
+
+# Host-only deterministic planner tests. This target does not link CANN and
+# does not launch a kernel.
+add_executable(test_mipmap_plan
+    tests/test_mipmap_plan.cpp
+)
+
+add_executable(test_trilinear_plan
+    tests/test_trilinear_plan.cpp
 )
 
 if(BUILD_PYTHON_EXT)
@@ -78,6 +102,7 @@ if(BUILD_PYTHON_EXT)
         _GLIBCXX_USE_CXX11_ABI=${CXX11_ABI}
     )
     target_include_directories(_ascend_diffrast_c PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
         "${TORCH_DIR}/include"
         "${TORCH_DIR}/include/torch/csrc/api/include"
         "${TORCH_NPU_DIR}/include"

@@ -9,15 +9,17 @@ include setup.py
 include pyproject.toml
 include .gitignore
 
-# Root Ascend C / C++ kernels and benches
+# Root Ascend C / C++ kernels, benches and the host-side planner header
 include *.cpp
+include *.h
 
 # Python package, pybind extension and fused C++ headers
 recursive-include python *.py *.cpp *.hpp
 
-# Offline CPU tests, demos, assets, docs and sanitized benchmark JSON
+# Offline CPU tests, demos, examples, assets, docs and sanitized benchmark JSON
 graft tests
 graft demos
+graft examples
 graft assets
 graft docs
 graft benchmarks

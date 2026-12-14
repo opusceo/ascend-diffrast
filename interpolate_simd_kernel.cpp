@@ -65,7 +65,7 @@ public:
             return;
         }
         AscendC::LocalTensor<float> attrLocal = attrBuf.Get<float>();
-        if (this->numTris > 0) {
+        if (this->numTris > 0 && this->numTris <= MAX_DIFF_TRIS) {
             AscendC::DataCopy(attrLocal, attrGm, this->numTris * ATTR_STRIDE);
             AscendC::PipeBarrier<PIPE_ALL>();
         }
@@ -110,46 +110,65 @@ public:
             AscendC::Muls(tmp0, tmp0, -1.0f, vecLen);
             AscendC::Adds(w2, tmp0, 1.0f, vecLen);
 
-            for (uint32_t t = 0; t < this->numTris; ++t) {
-                uint32_t base = t * ATTR_STRIDE;
-                float rA = attrLocal.GetValue(base + 0);
-                float gA = attrLocal.GetValue(base + 1);
-                float bA = attrLocal.GetValue(base + 2);
-                float rB = attrLocal.GetValue(base + 3);
-                float gB = attrLocal.GetValue(base + 4);
-                float bB = attrLocal.GetValue(base + 5);
-                float rC = attrLocal.GetValue(base + 6);
-                float gC = attrLocal.GetValue(base + 7);
-                float bC = attrLocal.GetValue(base + 8);
-                float tidVal = static_cast<float>(static_cast<int32_t>(t + 1));
+            if (this->numTris <= MAX_DIFF_TRIS) {
+                for (uint32_t t = 0; t < this->numTris; ++t) {
+                    uint32_t base = t * ATTR_STRIDE;
+                    float rA = attrLocal.GetValue(base + 0);
+                    float gA = attrLocal.GetValue(base + 1);
+                    float bA = attrLocal.GetValue(base + 2);
+                    float rB = attrLocal.GetValue(base + 3);
+                    float gB = attrLocal.GetValue(base + 4);
+                    float bB = attrLocal.GetValue(base + 5);
+                    float rC = attrLocal.GetValue(base + 6);
+                    float gC = attrLocal.GetValue(base + 7);
+                    float bC = attrLocal.GetValue(base + 8);
+                    float tidVal = static_cast<float>(static_cast<int32_t>(t + 1));
 
-                AscendC::Adds(tmp0, id, -tidVal, vecLen);
-                AscendC::Abs(tmp0, tmp0, vecLen);
-                AscendC::CompareScalar(maskEq8, tmp0, 0.5f, AscendC::CMPMODE::LT, vecLen);
+                    AscendC::Adds(tmp0, id, -tidVal, vecLen);
+                    AscendC::Abs(tmp0, tmp0, vecLen);
+                    AscendC::CompareScalar(maskEq8, tmp0, 0.5f, AscendC::CMPMODE::LT, vecLen);
 
-                // R = u*rA + v*rB + w2*rC
-                AscendC::Muls(tmp0, u, rA, vecLen);
-                AscendC::Muls(tmp1, v, rB, vecLen);
-                AscendC::Add(tmp0, tmp0, tmp1, vecLen);
-                AscendC::Muls(tmp1, w2, rC, vecLen);
-                AscendC::Add(tmp0, tmp0, tmp1, vecLen);
-                AscendC::Select(outR, maskEq8, tmp0, outR, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, vecLen);
+                    // R = u*rA + v*rB + w2*rC
+                    AscendC::Muls(tmp0, u, rA, vecLen);
+                    AscendC::Muls(tmp1, v, rB, vecLen);
+                    AscendC::Add(tmp0, tmp0, tmp1, vecLen);
+                    AscendC::Muls(tmp1, w2, rC, vecLen);
+                    AscendC::Add(tmp0, tmp0, tmp1, vecLen);
+                    AscendC::Select(outR, maskEq8, tmp0, outR, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, vecLen);
 
-                // G = u*gA + v*gB + w2*gC
-                AscendC::Muls(tmp0, u, gA, vecLen);
-                AscendC::Muls(tmp1, v, gB, vecLen);
-                AscendC::Add(tmp0, tmp0, tmp1, vecLen);
-                AscendC::Muls(tmp1, w2, gC, vecLen);
-                AscendC::Add(tmp0, tmp0, tmp1, vecLen);
-                AscendC::Select(outG, maskEq8, tmp0, outG, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, vecLen);
+                    // G = u*gA + v*gB + w2*gC
+                    AscendC::Muls(tmp0, u, gA, vecLen);
+                    AscendC::Muls(tmp1, v, gB, vecLen);
+                    AscendC::Add(tmp0, tmp0, tmp1, vecLen);
+                    AscendC::Muls(tmp1, w2, gC, vecLen);
+                    AscendC::Add(tmp0, tmp0, tmp1, vecLen);
+                    AscendC::Select(outG, maskEq8, tmp0, outG, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, vecLen);
 
-                // B = u*bA + v*bB + w2*bC
-                AscendC::Muls(tmp0, u, bA, vecLen);
-                AscendC::Muls(tmp1, v, bB, vecLen);
-                AscendC::Add(tmp0, tmp0, tmp1, vecLen);
-                AscendC::Muls(tmp1, w2, bC, vecLen);
-                AscendC::Add(tmp0, tmp0, tmp1, vecLen);
-                AscendC::Select(outB, maskEq8, tmp0, outB, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, vecLen);
+                    // B = u*bA + v*bB + w2*bC
+                    AscendC::Muls(tmp0, u, bA, vecLen);
+                    AscendC::Muls(tmp1, v, bB, vecLen);
+                    AscendC::Add(tmp0, tmp0, tmp1, vecLen);
+                    AscendC::Muls(tmp1, w2, bC, vecLen);
+                    AscendC::Add(tmp0, tmp0, tmp1, vecLen);
+                    AscendC::Select(outB, maskEq8, tmp0, outB, AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, vecLen);
+                }
+            } else {
+                // O(N) direct gather path for meshes with > MAX_DIFF_TRIS triangles (prevents UB overflow).
+                AscendC::PipeBarrier<PIPE_ALL>();
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    int32_t tid_i = static_cast<int32_t>(id.GetValue(k) + 0.5f);
+                    if (tid_i < 1 || static_cast<uint32_t>(tid_i) > this->numTris) {
+                        continue;
+                    }
+                    uint32_t base = static_cast<uint32_t>(tid_i - 1) * ATTR_STRIDE;
+                    float uk = u.GetValue(k);
+                    float vk = v.GetValue(k);
+                    float wk = w2.GetValue(k);
+                    outR.SetValue(k, uk * attrGm.GetValue(base + 0) + vk * attrGm.GetValue(base + 3) + wk * attrGm.GetValue(base + 6));
+                    outG.SetValue(k, uk * attrGm.GetValue(base + 1) + vk * attrGm.GetValue(base + 4) + wk * attrGm.GetValue(base + 7));
+                    outB.SetValue(k, uk * attrGm.GetValue(base + 2) + vk * attrGm.GetValue(base + 5) + wk * attrGm.GetValue(base + 8));
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
             }
 
             inUQue.FreeTensor(u);
@@ -285,7 +304,7 @@ public:
         }
 
         AscendC::LocalTensor<float> attrLocal = attrBuf.Get<float>();
-        if (this->numTris > 0) {
+        if (this->numTris > 0 && this->numTris <= MAX_DIFF_TRIS) {
             AscendC::DataCopy(attrLocal, attrGm, this->numTris * ATTR_STRIDE);
             AscendC::PipeBarrier<PIPE_ALL>();
         }

@@ -2,165 +2,132 @@
 
 ![ascend-diffrast 3D opt_pos demo](assets/opt_pos_demo.gif)
 
-**[English](#english) | [中文](#中文)** · also [`README_zh.md`](README_zh.md)
+**[English](#english) | [中文](#中文)** · also [`README_zh.md`](README_zh.md) · [`CHANGELOG.md`](CHANGELOG.md)
 
-**Recommended install: [v0.2.2 release](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.2.2) · [Download the source distribution](https://github.com/opusceo/ascend-diffrast/releases/download/v0.2.2/ascend_diffrast-0.2.2.tar.gz).** Use v0.2.2 instead of v0.2.1, whose source distribution fails to import after installation.
+**Latest release: `v0.3.0`** — Native Ascend C area-weighted NPOT trilinear mipmap filtering + `HybridAutopilot` (`NPUGraph` + eager Adam), verified live on **Huawei Ascend 910C (CANN 9.0.0)**.
 
 ---
 
 ## English
 
-`ascend-diffrast` is an open-source, clean-room differentiable 3D triangle rasterizer written from scratch in native **Ascend C** (AI Vector SIMD) for **Huawei Ascend NPU** (Ascend 910C / CANN 9.0.0) with zero Python in the hot path (contains no code derived from NVIDIA `nvdiffrast`).
-Version `v0.2.0` builds on the end-to-end 3D geometry differentiation of `v0.1.0` (`rasterize`, `interpolate`, silhouette `antialias`, analytical `dL/dpos` and `dL/dattr` backward passes) with `dr.texture` bilinear sampling (`WRAP`/`CLAMP`), zero-atomic texel-space binning backward, lock-free two-level tile binning, sparse silhouette antialiasing, `NPUGraph` + persistent `RenderWorkspace`, `rast_db`, AABB near-plane clipping, and multi-view `RenderWorkspace(B, ...)`.
+`ascend-diffrast` is an open-source, clean-room differentiable 3D triangle rasterizer and mipmapped texture engine written from scratch in native **Ascend C** (AI Vector SIMD) for **Huawei Ascend NPU** (Ascend 910C / CANN 9.0.0) with zero Python in the hot path (contains no code derived from NVIDIA `nvdiffrast`).
 
-### What's New in v0.2.0
+Version **`v0.3.0`** introduces native **area-weighted NPOT mipmap pyramids & trilinear filtering** (`dr.trilinear_texture`, `dr.interpolate_trilinear`), **`dr.hybrid_autopilot`** (`NPUGraph` forward+loss+backward with eager Adam, **`7.00×`** speedup at **`0.0`** error), C++ device-table caching + 1D UB batching (up to **`22.71×`** faster pyramid build and **`7.37×`** faster pipeline), and a **`> 32`-triangle `interpolate` UB fix** verified up to **200k triangles** with **0 NaN/Inf**.
 
-Every number cites a file under `benchmarks/` or the source tree. Hardware for NPU JSON: Ascend 910C (`Ascend910_9362`), CANN 9.0.0, torch 2.7.1, torch_npu 2.7.1.post4.
+### Visual Comparison on Ascend 910C (`512×512`, vs. 8×8 Supersampled Reference)
 
-- **New API — `dr.texture(tex, uv, rast, boundary_mode="wrap"|"clamp")`:** Bilinear sampling as a `torch.autograd.Function` (`python/ascend_diffrast/texture.py`).
-- **`NPUGraph` + persistent `RenderWorkspace` (`FusedRenderFunction`, Dispatch Wall):** Median **`0.8995 ms/step`** (mode C) vs **`7.0808 ms/step`** baseline (mode A) on a `128×128` 8-tri 3D octahedron, 100 Adam steps (**`7.87×`**). Final losses: NPUGraph `6.9695e-5` vs baseline `2.6696e-5` (converges; **not** identical). Source: [`benchmarks/ascendc_v02_dispatch_results.json`](benchmarks/ascendc_v02_dispatch_results.json).
-- **Zero-atomic texel-space tile binning (`texture_bwd_texel_tiled`):** `32×32` texel tiles, `12 KB` UB/tile (`texture_texel_binned_kernel.cpp`). On-chip Pass 4: **`3.99 ms`** vs atomic **`27.43 ms`** (**`6.87×`**); e2e speedups **`1.89×`** at `512×512` and **`3.58×`** at `1024×1024` ([`benchmarks/v02_texel_binned_results.json`](benchmarks/v02_texel_binned_results.json)). CPU FP64 parity vs dense oracle: **`dtex_max_err = 0.00e+00`** (`tests/test_texel_binned_bwd_cpu.cpp`).
-- **`dr.texture` NPU gradcheck (`PASS`):** WRAP `dtex_max_err = 6.0005e-6`, `duv_max_err = 4.1279e-6`; CLAMP `6.7134e-6` / `4.5383e-6` ([`benchmarks/v02_npu_suite_results.json`](benchmarks/v02_npu_suite_results.json)).
-- **Lock-free tile binning + UB-batched `rasterize_simd_binned` (`BIN_RAST_TRI_BATCH = 32`):** Verified `id_mismatch = 0` across **`1k..200k` triangles** and **`512×512..2048×2048`**; on this workload `aiv_vec_ratio = 77.3%` for `rasterize_simd_binned` (not comparable to the v0.1 single-tri `rasterize_simd` figure of `73.4%` at `1024×1024`) ([`benchmarks/v02_binned_rasterize_results.json`](benchmarks/v02_binned_rasterize_results.json)).
-- **Sparse silhouette antialiasing:** `16×16` tile early-reject; **`280`** active edges at `128×128` octahedron; NPU backward median **`106 µs`** ([`benchmarks/v02_sparse_antialias_results.json`](benchmarks/v02_sparse_antialias_results.json)).
-- **8-view inverse texturing demo — synthetic / procedural GT** ([`demos/inverse_texturing_demo.py`](demos/inverse_texturing_demo.py)): `rasterize → interpolate(UV) → texture → antialias + Adam`; no external mesh/texture assets. Result: `64×64` tex, `8` views at `128×128`, `80` Adam steps, `3.339 s`, loss drop **`8512.7×`**, **`60.02 dB` PSNR**, `PASS` ([`benchmarks/v02_texturing_demo_results.json`](benchmarks/v02_texturing_demo_results.json)).
-- **Other:** `rast_db` + AABB near-plane clip; multi-view `RenderWorkspace(B=1..16)` **`6.827–9.701 ms/view`** across `128×128..512×512` ([`benchmarks/v02_npu_suite_results.json`](benchmarks/v02_npu_suite_results.json)).
+**Forward filtering (`v0.2.0` bilinear vs. `v0.3.0` trilinear mipmap):**
 
-### Performance Comparison (Same-Chip: Huawei Ascend 910C, 32 AI Vector Cores)
+![S1 forward filtering comparison](assets/S1-preview.png)
+![Avocado forward filtering comparison](assets/Avocado-preview.png)
 
-| Workload / Implementation | Latency (median) | On-chip `msprof` | `aiv_vec_ratio` | Same-Chip Speedup |
-|---|---:|---:|---:|---:|
-| PyTorch / `torch_npu` baseline (`32×32`, fwd / bwd) | `35.48 / 16.18 ms` | — | — | `1.0×` (PyTorch NPU baseline) |
-| **Python + `ascend_diffrast` (`32×32`, full 3D fwd / bwd)** | **`3.57 / 3.77 ms`** | — | — | **`9.9×` fwd / `4.3×` bwd** |
-| **Python + `ascend_diffrast` (`512×512`, full 3D fwd / bwd)** | **`4.44 / 3.76 ms`** | — | — | — |
-| **Full 3D `rasterize+interpolate+antialias` (`128×128`, 8 tris)** | **`2.81 / 4.54 ms`** (Python) | **`109.2 / 155.5 µs`** (`264.7 µs` total) | `24.1–54.2 %` | ~3 777 steps/s on-chip |
-| Scalar Ascend C `rasterize` (`1024×1024`, 1 tri) | `4.816 ms` | `4 795.0 µs` | `0.0 %` (`99.7 %` scalar) | `1.0×` (Ascend C scalar) |
-| **SIMD Ascend C `rasterize`** (`512×512`, 1 tri) | **`0.0448 ms`** (>22 300 FPS) | **`25.68 µs`** | **`68.1 %`** | **`27.2×` vs. scalar** |
-| **SIMD Ascend C `rasterize`** (`1024×1024`, 1 tri) | **`0.1110 ms`** (>9 000 FPS) | **`90.72 µs`** | **`73.4 %`** | **`43.4×` e2e / `52.9×` on-chip** |
-| **SIMD Ascend C + AABB Culling** (`512×512`, **1 024 tris**) | **`1.444 ms`** (~692 FPS) | — | — | **`12.1×` vs. brute-force** (`0` mismatches) |
+**200-step inverse texture optimization from neutral gray (`HybridAutopilot` + Adam, evaluated on unseen novel views):**
 
-*Sanitized benchmark JSON artifacts are stored in [`benchmarks/`](benchmarks/).*
+![S1 200-step novel-view comparison](assets/S1-train200-preview.png)
+![Avocado 200-step novel-view comparison](assets/Avocado-train200-preview.png)
 
-### Verified Environment
+### What's New in v0.3.0 (Measured on Huawei Ascend 910C)
 
-- **Accelerator:** Huawei Ascend 910C (`Ascend910_9362`, 32 AI Vector Cores)
-- **CANN:** `9.0.0` (`ascendc.cmake`, `ccec` / BiSheng)
-- **PyTorch / NPU:** `torch 2.7.1`, `torch_npu 2.7.1.post4` (`_GLIBCXX_USE_CXX11_ABI=1`)
+Hardware: Huawei Ascend 910C (`Ascend910_9362`, 32 AI Vector Cores), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`, FP32, median of 3 independent processes.
 
-### Quick Start (10 Lines of Python)
+- **Native Area-Weighted NPOT Mipmap & Trilinear Filtering (`dr.trilinear_texture`, `dr.interpolate_trilinear`):**
+  - Pure Ascend C forward & zero-atomic texel-binned backward kernels (`mipmap_area_kernel.cpp`, `mipmap_area_backward_kernel.cpp`, `trilinear_forward_kernel.cpp`, `trilinear_backward_kernel.cpp`), strict fail-closed NPU-only API (`MipmapUnavailableError`, no silent CPU fallback).
+  - **1D UB input batching** (`TRI_FWD_BATCH = 256`, `7 KB` UB ≪ `256 KB` limit), stack-cached level metadata, F4 `torch::empty` pyramid + single reused workspace, and bounded C++ device-table caching (`ascend_diffrast_ext.cpp`).
+- **Hybrid Autopilot (`dr.hybrid_autopilot`):**
+  - Captures `forward + loss + backward` into `NPUGraph` while keeping Adam/SGD in eager mode, with automatic warmup, state reset, and in-place gradient zeroing.
+  - **`1.047 ms/step`** vs. eager **`7.329 ms/step`** on T3 (`128×128`, 100 steps incl. Adam) → **`7.00×` speedup** with **`0.0` max relative error** across all 3 runs and 300-step check.
+- **Dense Mesh Fix (`> 32` triangles):**
+  - Fixed UB buffer overflow in `InterpolateFwdSimdKernel` for meshes with `> 32` triangles via an $O(N)$ direct gather path (preserving the `≤ 32` SIMD path bit-for-bit) + added missing `PipeBarrier<PIPE_ALL>()` in `RasterizeSimdKernel`.
+
+#### Mipmap & Trilinear Speedup on Ascend 910C (Before vs. Final `v0.3.0`)
+
+| Resolution | Operation | `[redacted]` Baseline | Final `v0.3.0` | Speedup |
+|---|---|---:|---:|---:|
+| **`128×128`** | `pyramid` / `pipeline` | `6.562` / `7.559 ms` | **`0.289`** / **`1.026 ms`** | **`22.71×`** / **`7.37×`** |
+| **`256×256`** | `pyramid` / `pipeline` | `7.483` / `12.392 ms` | **`0.474`** / **`3.132 ms`** | **`15.79×`** / **`3.96×`** |
+| **`512×512`** | `pyramid` / `sample` / `pipeline` | `12.318` / `12.741` / `25.040 ms` | **`1.605`** / **`9.237`** / **`11.093 ms`** | **`7.67×`** / **`1.38×`** / **`2.26×`** |
+
+#### Image Quality & 200-Step Novel-View Training (`512×512`, 0 NaN/Inf)
+
+| Scene | Forward PSNR (`v0.2.0` → `v0.3.0`) | 200-Step Novel-View PSNR (`v0.2.0` → `v0.3.0`) | `v0.3.0` Training Step |
+|---|---:|---:|---:|
+| **S1** (oblique plane + seam) | `13.99` → **`26.64 dB`** (**`+12.65 dB`**) | `19.24` → **`25.98 dB`** (**`+6.74 dB`**) | `36.23 ms/step` |
+| **Avocado** (Khronos glTF CC0) | `53.08` → **`57.95 dB`** (**`+4.88 dB`**) | `30.81` → **`49.05 dB`** (**`+18.24 dB`**) | `20.85 ms/step` |
+
+#### Dense Geometry & Multi-View Stress Baseline (`0 NaN/Inf`, Baseline for `v0.4.0`)
+
+| Workload | Median Latency | Throughput / Peak HBM (alloc / res) | Dominant Phase |
+|---|---:|---:|---|
+| Dense mesh **`49,928` tris** (`512×512`, full step) | **`69.18 ms/step`** | `65.69 / 88.0 MB` | Rasterize + Trilinear |
+| Dense mesh **`199,712` tris** (`512×512`, full step) | **`166.47 ms/step`** | `78.36 / 116.0 MB` | Rasterize (linear batch) |
+| Multi-view **`256×256 × 16`** (`4,050` tris, shared `512²` tex) | **`137.98 ms/step`** | **`7.60 Mpx/s`** · `104.5 / 136.0 MB` | `Trilinear Bwd` (`61.5%`) |
+| Multi-view **`512×512 × 8`** (`4,050` tris, shared `512²` tex) | **`237.62 ms/step`** | **`8.83 Mpx/s`** · `186.0 / 226.0 MB` | `Trilinear Bwd` (`63.8%`) |
+
+### 2-Minute Quickstart (`examples/quickstart_v03.py`)
+
+Run the self-contained end-to-end `v0.3.0` example (zero external assets) using `dr.trilinear_texture` + `dr.hybrid_autopilot`:
+
+```bash
+source "${ASCEND_HOME_PATH}/set_env.sh"
+python examples/quickstart_v03.py
+# ascend_diffrast 0.3.0 | 100 steps in 864.5 ms (8.645 ms/step) | final loss=0.000005 | PSNR=53.48 dB | saved quickstart_v03_output.png
+```
+
+<p align="left"><img src="assets/quickstart_v03_output.png" alt="Quickstart v0.3.0 output" width="256" /></p>
+
+Minimal API snippet:
 
 ```python
 import torch, torch_npu, ascend_diffrast as dr
 
-device = torch.device("npu:0")
-pos = torch.tensor([[-0.5, -0.5, 0.1, 1.0], [0.5, -0.5, 0.1, 1.0], [0.0, 0.6, 0.1, 1.0]], device=device, requires_grad=True)
-attr = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, requires_grad=True)
-tri = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
+dev = torch.device("npu:0")
+rast = dr.rasterize(pos, tri, (256, 256))
+uv_soa = dr.interpolate(uv_attr, rast, tri, (256, 256))[:2].contiguous()
 
-rast = dr.rasterize(pos, tri, (128, 128))
-img = dr.antialias(dr.interpolate(attr, rast, tri, (128, 128)), rast, pos, tri, (128, 128))
-img.mean().backward()  # Computes analytical dL/dpos (rast + AA) and dL/dattr on NPU
+logits = torch.zeros((3, 256, 256), device=dev, requires_grad=True)
+opt = torch.optim.Adam([logits], lr=0.12)
+
+def loss_fn():
+    pred = dr.trilinear_texture(torch.sigmoid(logits), uv_soa, rast, lod=lod, boundary_mode="wrap")
+    return ((pred - target) ** 2).mean()
+
+step = dr.hybrid_autopilot(loss_fn, opt, warmup=3)
+for _ in range(100):
+    loss = step()
 ```
 
 ### Build & Install
 
-Install the published v0.2.2 source distribution in the verified Ascend environment above. It builds the native extension and requires the CANN toolchain, PyTorch, and `torch_npu` to be installed first.
+Install in the verified Ascend environment (CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`, setuptools ≥ 65.5):
 
 ```bash
 source "${ASCEND_HOME_PATH}/set_env.sh"
-python -m pip install --no-build-isolation --no-deps https://github.com/opusceo/ascend-diffrast/releases/download/v0.2.2/ascend_diffrast-0.2.2.tar.gz
-python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.2.2
+python -m pip install --no-build-isolation --no-deps .
+python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.3.0
+python -m unittest discover -s tests -p "test_*_npu.py" -v                  # 20/20 PASS
 ```
 
-For development from a local checkout, after sourcing the CANN environment:
+### Previous Releases (`v0.2.0` – `v0.2.2` & `v0.1.0`)
 
-```bash
-python -m pip install -e . --no-build-isolation --no-deps
-python tests/test_torch_npu_e2e.py
-```
+- **`v0.2.2`:** Fixed sdist `from __future__` ordering and `setuptools 65.5` PEP 621 metadata; added `scripts/check_sdist_packaging.py`.
+- **`v0.2.0`:** Added `dr.texture` bilinear sampling (`WRAP`/`CLAMP`), zero-atomic texel-binned backward (`32×32` tiles, `6.87×` Pass 4 speedup), lock-free tile binning (`1k..200k` tris, `0` ID mismatches), sparse silhouette antialiasing (`106 µs` bwd), `RenderWorkspace` / `FusedRenderFunction`, `rast_db`, AABB near-plane clipping, and multi-view support.
+- **`v0.1.0`:** Initial clean-room Ascend C SIMD `rasterize` (`43.4×` e2e vs. scalar), `interpolate`, silhouette `antialias`, CPU FP64 oracle, and zero-copy `pybind11` + `torch_npu` extension.
 
-### Changelog (`v0.1.0`) & Known Limitations
-
-- **Added:** Pure Ascend C AI Vector SIMD `rasterize` (with AABB tile culling & 64-tri UB batching), `rasterize_backward`, `interpolate` fwd/bwd, silhouette `antialias` fwd/bwd, CPU FP64 reference oracle (`cpu_oracle_test.cpp`), and zero-copy `pybind11` + `torch_npu` (`PrivateUse1`, `stream(true)`, `NPUCachingAllocator`) Python extension.
-- **Verified:** `0` ID mismatches vs. FP64 oracle; `0.00000000` `dL/dpos (x, y, w)` gradcheck error on the CPU FP64 reference oracle and `~0.0029` (`dL/dpos`) / `2.55e-06` (`dL/dattr`) on-chip FP32 finite-diff (`eps=2e-4`) on Ascend 910C; `320×` MSE loss reduction on 8-triangle 3D octahedron optimization directly in PyTorch on `npu:0`.
-- **Known limitations in `v0.1.0`:** No texture sampler (`texture`) and no screen-space barycentric derivatives (`rast_db`) yet; `antialias` silhouette pass uses a 3-row UB window with scalar boundary stepping (SIMD edge pre-filter planned for `v0.2.0`).
+*Full benchmark JSON artifacts are in [`benchmarks/`](benchmarks/) and detailed `v0.3.0` reports are in `research/V03-FINAL.md` and `research/V03-STRESS-BASELINE.md`.*
 
 ---
 
 ## 中文
 
-`ascend-diffrast` 是一个面向 **华为昇腾 NPU（Ascend 910C / CANN 9.0.0）** 的开源、从零净室实现（clean-room，不含任何 NVIDIA `nvdiffrast` 代码）的原生 **Ascend C（AI Vector SIMD）** 可微 3D 三角形光栅化器，热路径零 Python 开销。
-`v0.2.0` 在 `v0.1.0` 端到端 3D 几何可微渲染（`rasterize`、`interpolate`、轮廓 `antialias`、解析 `dL/dpos` 与 `dL/dattr` 反向传播）基础上，进一步新增可微双线性纹理采样（`dr.texture` `WRAP`/`CLAMP`）、零原子纹理空间分块反向传播（`texture_bwd_texel_tiled`）、无锁两级三角形 Tile Binning、稀疏轮廓抗锯齿、`NPUGraph` + 持久 `RenderWorkspace`、`rast_db`、AABB 近裁剪面裁剪及多视角支持。
+`ascend-diffrast` 是一个面向 **华为昇腾 NPU（Ascend 910C / CANN 9.0.0）** 的开源、从零净室实现（clean-room，不含任何 NVIDIA `nvdiffrast` 代码）的原生 **Ascend C（AI Vector SIMD）** 可微 3D 光栅化与三线性 Mipmap 纹理引擎，热路径零 Python 开销。详细中文文档见 [`README_zh.md`](README_zh.md)。
 
-### What's New in v0.2.0（新特性）
+### v0.3.0 核心亮点（华为昇腾 910C 实测）
 
-NPU 数字均来自 `benchmarks/` JSON；硬件：Ascend 910C（`Ascend910_9362`）、CANN 9.0.0、torch 2.7.1、torch_npu 2.7.1.post4。
-
-- **新 API — `dr.texture(..., boundary_mode="wrap"|"clamp")`：** `torch.autograd.Function`（`python/ascend_diffrast/texture.py`）。
-- **`NPUGraph` + 持久 `RenderWorkspace`（Dispatch Wall）：** **`0.8995 ms/step`**（mode C）对比 **`7.0808 ms/step`**（mode A），约 **`7.87×`**。最终 loss：`6.9695e-5` vs `2.6696e-5`（可收敛，**并非** identical）。来源：[`benchmarks/ascendc_v02_dispatch_results.json`](benchmarks/ascendc_v02_dispatch_results.json)。
-- **零原子纹理空间分块反向（`texture_bwd_texel_tiled`）：** `32×32` tile、`12 KB` UB/tile。片上 Pass 4：**`3.99 ms`** vs 原子 **`27.43 ms`**（**`6.87×`**）；端到端加速 **`1.89×`**（`512×512`）、**`3.58×`**（`1024×1024`）（[`benchmarks/v02_texel_binned_results.json`](benchmarks/v02_texel_binned_results.json)）。CPU FP64 对齐 dense oracle：**`dtex_max_err = 0.00e+00`**。
-- **`dr.texture` NPU 梯度检查（`PASS`）：** 见 [`benchmarks/v02_npu_suite_results.json`](benchmarks/v02_npu_suite_results.json)。
-- **无锁 Tile Binning + UB 批量 `rasterize_simd_binned`（`BIN_RAST_TRI_BATCH = 32`）：** `1k..200k` 三角形、`512×512..2048×2048`，`id_mismatch = 0`；该负载下 `rasterize_simd_binned` 的 `aiv_vec_ratio = 77.3%`（与 v0.1 单三角形 `rasterize_simd` 在 `1024×1024` 的 `73.4%` **不可直接对比**）（[`benchmarks/v02_binned_rasterize_results.json`](benchmarks/v02_binned_rasterize_results.json)）。
-- **稀疏轮廓抗锯齿：** `128×128` 八面体 **`280`** 条有效边；NPU 反向中位 **`106 µs`**（[`benchmarks/v02_sparse_antialias_results.json`](benchmarks/v02_sparse_antialias_results.json)）。
-- **8 视角逆向纹理演示 — 合成/程序化真值：** 无外部资产；`8512.7×` loss、`60.02 dB` PSNR（[`benchmarks/v02_texturing_demo_results.json`](benchmarks/v02_texturing_demo_results.json)）。
-- **其他：** 多视角 `B=1..16`：`6.827–9.701 ms/view`（[`benchmarks/v02_npu_suite_results.json`](benchmarks/v02_npu_suite_results.json)）。
-
-### 同芯片性能对比（Ascend 910C，32 个 AI Vector 核）
-
-| 测试项 / 实现方式 | 端到端中位延迟 | `msprof` 芯片耗时 | `aiv_vec_ratio` | 同芯片加速比 |
-|---|---:|---:|---:|---:|
-| PyTorch / `torch_npu` 基线（`32×32`，fwd / bwd） | `35.48 / 16.18 ms` | — | — | `1.0×`（PyTorch NPU 基线） |
-| **Python + `ascend_diffrast`（`32×32`，完整 3D fwd / bwd）** | **`3.57 / 3.77 ms`** | — | — | **`9.9×` fwd / `4.3×` bwd** |
-| **Python + `ascend_diffrast`（`512×512`，完整 3D fwd / bwd）** | **`4.44 / 3.76 ms`** | — | — | — |
-| **完整 3D 可微流水线（`128×128`，8 三角形）** | **`2.81 / 4.54 ms`**（Python） | **`109.2 / 155.5 µs`**（总计 `264.7 µs`） | `24.1–54.2 %` | 片上约 3 777 步/秒 |
-| 标量 Ascend C `rasterize`（`1024×1024`，1 三角形） | `4.816 ms` | `4 795.0 µs` | `0.0 %`（`99.7 %` scalar） | `1.0×`（标量核） |
-| **SIMD Ascend C `rasterize`**（`512×512`，1 三角形） | **`0.0448 ms`**（>22 300 FPS） | **`25.68 µs`** | **`68.1 %`** | **`27.2×`** |
-| **SIMD Ascend C `rasterize`**（`1024×1024`，1 三角形） | **`0.1110 ms`**（>9 000 FPS） | **`90.72 µs`** | **`73.4 %`** | **`43.4×` 端到端 / `52.9×` 片上** |
-| **SIMD Ascend C + AABB 剔除**（`512×512`，**1 024 三角形**） | **`1.444 ms`**（~692 FPS） | — | — | **`12.1×`**（`0` 误差） |
-
-### 已验证环境
-
-- **硬件：** Huawei Ascend 910C（`Ascend910_9362`，32 AI Vector 核）
-- **CANN：** `9.0.0`（`ascendc.cmake`、`ccec` / BiSheng）
-- **PyTorch / NPU：** `torch 2.7.1`、`torch_npu 2.7.1.post4`（`_GLIBCXX_USE_CXX11_ABI=1`）
-
-### 10 行 Python 快速上手
-
-```python
-import torch, torch_npu, ascend_diffrast as dr
-
-device = torch.device("npu:0")
-pos = torch.tensor([[-0.5, -0.5, 0.1, 1.0], [0.5, -0.5, 0.1, 1.0], [0.0, 0.6, 0.1, 1.0]], device=device, requires_grad=True)
-attr = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], device=device, requires_grad=True)
-tri = torch.tensor([[0, 1, 2]], dtype=torch.int32, device=device)
-
-rast = dr.rasterize(pos, tri, (128, 128))
-img = dr.antialias(dr.interpolate(attr, rast, tri, (128, 128)), rast, pos, tri, (128, 128))
-img.mean().backward()  # 在 NPU 上自动计算 dL/dpos (rasterize + antialias) 与 dL/dattr
-```
-
-### 编译与安装
-
-请在上述已验证的昇腾环境中安装 v0.2.2 源码包。安装时会编译原生扩展，请先安装 CANN 工具链、PyTorch 和 `torch_npu`。
-
-```bash
-source "${ASCEND_HOME_PATH}/set_env.sh"
-python -m pip install --no-build-isolation --no-deps https://github.com/opusceo/ascend-diffrast/releases/download/v0.2.2/ascend_diffrast-0.2.2.tar.gz
-python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.2.2
-```
-
-从本地检出的源码进行开发时，先加载 CANN 环境，再运行：
-
-```bash
-python -m pip install -e . --no-build-isolation --no-deps
-python tests/test_torch_npu_e2e.py
-```
-
-### `v0.1.0` 更新日志与历史限制
-
-- **新增：** 原生 Ascend C SIMD `rasterize`（支持 AABB 剔除与 64 三角形 UB 分批）、`rasterize_backward`、`interpolate` 前反向、轮廓 `antialias` 前反向、CPU FP64 数值参考测试以及零拷贝 `pybind11` + `torch_npu` 扩展。
-- **已验证：** 相对 CPU FP64 参考实现 `0` 个三角形 ID 误差；CPU FP64 参考 `dL/dpos (x, y, w)` 梯度检查误差 `0.00000000`，昇腾 910C 片上 FP32 有限差分（`eps=2e-4`）误差约 `0.0029`（`dL/dpos`）与 `2.55e-06`（`dL/dattr`）；8 三角形 3D 八面体在 `npu:0` 上通过 PyTorch 直接优化 MSE 下降 `320×`。
-- **`v0.1.0` 已知限制：** 暂未包含纹理采样器（`texture`）与屏幕空间偏导数（`rast_db`）；`antialias` 轮廓分支在 `v0.2.0` 中将进一步 SIMD 向量化（以上均已在 `v0.2.0` 中实现）。
+- **原生面积加权 NPOT Mipmap 与三线性采样（`dr.trilinear_texture`、`dr.interpolate_trilinear`）：** 纯 Ascend C 前向与零原子纹理分块反向核，严格 Fail-Closed（无静默 CPU 回退）；通过 1D UB 批量加载（`TRI_FWD_BATCH=256`，`7 KB` UB ≪ `256 KB`）、F4 `torch::empty` 与 C++ 设备表缓存，实现金字塔最高 **`22.71×`**、整条流水线 **`7.37×`**（`128²`）/ **`2.26×`**（`512²`）加速。
+- **混合自动驾驶仪（`dr.hybrid_autopilot`）：** `NPUGraph` 捕获 `forward + loss + backward`，Adam 保持 eager 执行，**`7.00×`** 加速（`7.329 → 1.047 ms/step`），**`0.0`** 数值偏差。
+- **画质与 200 步新视角训练（`512×512`，0 NaN/Inf）：** 前向过滤 **S1 `+12.65 dB`**、**Avocado `+4.88 dB`**；200 步逆向纹理优化后新视角 PSNR **S1 `+6.74 dB`**（`19.24 → 25.98 dB`）、**Avocado `+18.24 dB`**（`30.81 → 49.05 dB`）。
+- **大网格修复与压力基线：** 修复 `interpolate_simd_kernel.cpp` 在 `> 32` 三角形下的 UB 越界问题；实测 **20 万三角形**（`166.47 ms/step`，`78.36 MB` HBM）与多视角 `512²×8`（`8.83 Mpx/s`）均 **0 NaN/Inf**。
+- **2 分钟快速上手：** `python examples/quickstart_v03.py`（Ascend 910C 实测 `100` 步耗时 **`864.5 ms`**，**`53.48 dB` PSNR**）。
 
 ## License
 

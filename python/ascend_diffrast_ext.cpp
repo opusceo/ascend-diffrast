@@ -2,12 +2,19 @@
 // Uses c10::DeviceType::PrivateUse1 validation, c10_npu::getCurrentNPUStream(...).stream(true),
 // and torch::empty / torch::zeros (NPUCachingAllocator) with zero aclrtMalloc/aclrtFree overhead.
 
+#include <algorithm>
 #include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <tuple>
+#include <vector>
 
 #include <torch/extension.h>
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "fused_pipeline.hpp"
+#include "mipmap_plan.h"
+#include "trilinear_plan.h"
 
 namespace py = pybind11;
 
@@ -107,6 +114,90 @@ extern "C" void launch_texture_bwd_simd(
     int32_t Tw,
     int32_t N,
     int32_t boundary_mode);
+
+extern "C" void mipmap_level_do(
+    void* stream,
+    uint32_t blockDim,
+    uint8_t* in_gm,
+    uint8_t* workspace_gm,
+    uint8_t* out_gm,
+    uint8_t* width_first_gm,
+    uint8_t* width_num_gm,
+    uint8_t* width_count_gm,
+    uint8_t* height_first_gm,
+    uint8_t* height_num_gm,
+    uint8_t* height_count_gm,
+    int32_t H,
+    int32_t W,
+    int32_t OH,
+    int32_t OW,
+    uint32_t width_den,
+    uint32_t height_den);
+
+extern "C" void mipmap_level_backward_do(
+    void* stream,
+    uint32_t blockDim,
+    uint8_t* grad_out_gm,
+    uint8_t* d_workspace_gm,
+    uint8_t* d_input_gm,
+    uint8_t* width_inv_out_gm,
+    uint8_t* width_inv_num_gm,
+    uint8_t* width_inv_count_gm,
+    uint8_t* height_inv_out_gm,
+    uint8_t* height_inv_num_gm,
+    uint8_t* height_inv_count_gm,
+    int32_t H,
+    int32_t W,
+    int32_t OH,
+    int32_t OW,
+    uint32_t width_den,
+    uint32_t height_den);
+
+extern "C" void launch_trilinear_forward(
+    void* stream,
+    uint32_t blockDim,
+    uint8_t* pyramid_gm,
+    uint8_t* level_dims_gm,
+    uint8_t* level_offsets_gm,
+    uint8_t* uv_gm,
+    uint8_t* lod_gm,
+    uint8_t* tri_id_gm,
+    uint8_t* out_gm,
+    int32_t levels,
+    int32_t n,
+    int32_t boundary,
+    uint8_t* triangles_gm,
+    int32_t triangle_count);
+
+extern "C" void trilinear_backward_do(
+    void* stream,
+    uint32_t blockDim,
+    uint8_t* pyramid_gm,
+    uint8_t* level_dims_gm,
+    uint8_t* level_offsets_gm,
+    uint8_t* level_ntx_gm,
+    uint8_t* level_tile_base_gm,
+    uint8_t* tile_meta_gm,
+    uint8_t* uv_gm,
+    uint8_t* lod_gm,
+    uint8_t* tri_id_gm,
+    uint8_t* grad_out_gm,
+    uint8_t* p_tiles_gm,
+    uint8_t* counts_gm,
+    uint8_t* write_off_gm,
+    uint8_t* tile_off_gm,
+    uint8_t* meta_gm,
+    uint8_t* bin_pixels_gm,
+    uint8_t* d_levels_gm,
+    uint8_t* d_uv_gm,
+    uint8_t* d_lod_gm,
+    int32_t levels,
+    int32_t n,
+    int32_t total_tiles,
+    int32_t tiles_stride,
+    uint32_t max_bin_entries,
+    int32_t boundary,
+    int32_t with_lod);
 
 static inline void check_npu_fp32(const torch::Tensor& t, const char* name) {
     TORCH_CHECK(t.device().type() == c10::DeviceType::PrivateUse1, name, " must be on NPU (PrivateUse1)");
@@ -307,6 +398,477 @@ static std::tuple<torch::Tensor, torch::Tensor> py_texture_bwd(
     return std::make_tuple(dTexSoA, dUvSoA);
 }
 
+static torch::Tensor host_i32_to_device(const std::vector<int32_t>& values, const torch::TensorOptions& options) {
+    auto cpu = torch::from_blob(const_cast<int32_t*>(values.data()),
+                                {static_cast<int64_t>(values.size())},
+                                torch::TensorOptions().dtype(torch::kInt32)).clone();
+    return cpu.to(options.device());
+}
+
+static torch::Tensor host_u32_to_device(const std::vector<uint32_t>& values, const torch::TensorOptions& options) {
+    std::vector<int32_t> signed_values(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        signed_values[i] = static_cast<int32_t>(values[i]);
+    }
+    return host_i32_to_device(signed_values, options);
+}
+
+struct MipmapLevelDeviceTables {
+    bool has_fwd = false;
+    bool has_bwd = false;
+    torch::Tensor h_first, h_num, h_count;
+    torch::Tensor w_first, w_num, w_count;
+    torch::Tensor h_inv_out, h_inv_num, h_inv_count;
+    torch::Tensor w_inv_out, w_inv_num, w_inv_count;
+};
+
+static MipmapLevelDeviceTables get_mipmap_level_tables(
+    const ascend_diffrast::mipmap::LevelPlan& plan,
+    const torch::TensorOptions& options,
+    bool need_bwd) {
+    using Key = std::tuple<int32_t, int32_t, int32_t>;
+    static std::mutex mu;
+    static std::map<Key, MipmapLevelDeviceTables> cache;
+    const Key key{static_cast<int32_t>(options.device().index()), plan.in_h, plan.in_w};
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        if (cache.size() >= 256) {
+            cache.clear();
+        }
+        it = cache.emplace(key, MipmapLevelDeviceTables{}).first;
+    }
+    auto& entry = it->second;
+    if (!need_bwd && !entry.has_fwd) {
+        entry.h_first = host_i32_to_device(plan.height.first, options);
+        entry.h_num = host_u32_to_device(plan.height.num, options);
+        entry.h_count = host_u32_to_device(plan.height.count, options);
+        entry.w_first = host_i32_to_device(plan.width.first, options);
+        entry.w_num = host_u32_to_device(plan.width.num, options);
+        entry.w_count = host_u32_to_device(plan.width.count, options);
+        entry.has_fwd = true;
+    }
+    if (need_bwd && !entry.has_bwd) {
+        entry.h_inv_out = host_i32_to_device(plan.height.inv_out, options);
+        entry.h_inv_num = host_u32_to_device(plan.height.inv_num, options);
+        entry.h_inv_count = host_u32_to_device(plan.height.inv_count, options);
+        entry.w_inv_out = host_i32_to_device(plan.width.inv_out, options);
+        entry.w_inv_num = host_u32_to_device(plan.width.inv_num, options);
+        entry.w_inv_count = host_u32_to_device(plan.width.inv_count, options);
+        entry.has_bwd = true;
+    }
+    return entry;
+}
+
+struct TrilinearMetaDeviceTables {
+    bool has_fwd = false;
+    bool has_bwd = false;
+    torch::Tensor d_dims, d_offsets;
+    torch::Tensor d_ntx, d_tbase, d_tmeta;
+};
+
+static TrilinearMetaDeviceTables get_trilinear_meta_tables(
+    int32_t H,
+    int32_t W,
+    const ascend_diffrast::trilinear::Plan& tplan,
+    const torch::TensorOptions& options,
+    bool need_bwd) {
+    using Key = std::tuple<int32_t, int32_t, int32_t>;
+    static std::mutex mu;
+    static std::map<Key, TrilinearMetaDeviceTables> cache;
+    const Key key{static_cast<int32_t>(options.device().index()), H, W};
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        if (cache.size() >= 256) {
+            cache.clear();
+        }
+        it = cache.emplace(key, TrilinearMetaDeviceTables{}).first;
+    }
+    auto& entry = it->second;
+    if (!entry.has_fwd) {
+        entry.d_dims = host_i32_to_device(tplan.level_dims, options);
+        entry.d_offsets = host_i32_to_device(tplan.level_offsets, options);
+        entry.has_fwd = true;
+    }
+    if (need_bwd && !entry.has_bwd) {
+        entry.d_ntx = host_i32_to_device(tplan.level_ntx, options);
+        entry.d_tbase = host_i32_to_device(tplan.level_tile_base, options);
+        entry.d_tmeta = host_i32_to_device(tplan.tile_meta, options);
+        entry.has_bwd = true;
+    }
+    return entry;
+}
+
+static torch::Tensor py_mipmap_level(const torch::Tensor& tex, uint32_t blockDim) {
+    check_npu_fp32(tex, "tex");
+    TORCH_CHECK(tex.dim() == 3 && tex.size(0) == 3, "tex must have shape [3, H, W]");
+    const int32_t H = static_cast<int32_t>(tex.size(1));
+    const int32_t W = static_cast<int32_t>(tex.size(2));
+    TORCH_CHECK(blockDim >= 1 && blockDim <= 32, "blockDim must be in [1, 32]");
+
+    const auto planned = ascend_diffrast::mipmap::plan_level(H, W);
+    TORCH_CHECK(planned.ok(), "MIPMAP_PLAN_INVALID: ", planned.message);
+    const auto& plan = planned.plan;
+
+    auto out = torch::empty({3, plan.out_h, plan.out_w}, tex.options());
+    auto workspace = torch::empty({static_cast<int64_t>(plan.horizontal_elems)}, tex.options());
+    auto tables = get_mipmap_level_tables(plan, tex.options(), /*need_bwd=*/false);
+
+    void* stream = current_npu_stream(tex);
+    mipmap_level_do(
+        stream, blockDim, ptr_u8(tex), ptr_u8(workspace), ptr_u8(out),
+        reinterpret_cast<uint8_t*>(tables.w_first.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.w_num.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.w_count.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.h_first.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.h_num.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.h_count.data_ptr<int32_t>()),
+        H, W, plan.out_h, plan.out_w, plan.width.den, plan.height.den);
+    return out;
+}
+
+static torch::Tensor py_mipmap_level_backward(
+    const torch::Tensor& grad_out,
+    int32_t H,
+    int32_t W,
+    uint32_t blockDim) {
+    check_npu_fp32(grad_out, "grad_out");
+    TORCH_CHECK(grad_out.dim() == 3 && grad_out.size(0) == 3,
+                "grad_out must have shape [3, OH, OW]");
+    TORCH_CHECK(blockDim >= 1 && blockDim <= 32, "blockDim must be in [1, 32]");
+
+    const auto planned = ascend_diffrast::mipmap::plan_level(H, W);
+    TORCH_CHECK(planned.ok(), "MIPMAP_PLAN_INVALID: ", planned.message);
+    const auto& plan = planned.plan;
+    TORCH_CHECK(grad_out.size(1) == plan.out_h && grad_out.size(2) == plan.out_w,
+                "grad_out shape must be [3, ", plan.out_h, ", ", plan.out_w, "] for input [", H, ", ", W, "]");
+
+    auto d_input = torch::empty({3, H, W}, grad_out.options());
+    auto workspace = torch::empty({static_cast<int64_t>(plan.horizontal_elems)}, grad_out.options());
+    auto tables = get_mipmap_level_tables(plan, grad_out.options(), /*need_bwd=*/true);
+
+    void* stream = current_npu_stream(grad_out);
+    mipmap_level_backward_do(
+        stream, blockDim, ptr_u8(grad_out), ptr_u8(workspace), ptr_u8(d_input),
+        reinterpret_cast<uint8_t*>(tables.w_inv_out.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.w_inv_num.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.w_inv_count.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.h_inv_out.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.h_inv_num.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tables.h_inv_count.data_ptr<int32_t>()),
+        H, W, plan.out_h, plan.out_w, plan.width.den, plan.height.den);
+    return d_input;
+}
+
+static torch::Tensor py_build_mipmap_pyramid(const torch::Tensor& tex, uint32_t blockDim) {
+    check_npu_fp32(tex, "tex");
+    TORCH_CHECK(tex.dim() == 3 && tex.size(0) == 3, "tex must have shape [3, H, W]");
+    const int32_t H = static_cast<int32_t>(tex.size(1));
+    const int32_t W = static_cast<int32_t>(tex.size(2));
+    TORCH_CHECK(blockDim >= 1 && blockDim <= 32, "blockDim must be in [1, 32]");
+
+    const auto planned = ascend_diffrast::trilinear::plan(H, W, 0);
+    TORCH_CHECK(planned.ok(), "TRILINEAR_PLAN_INVALID: ", planned.message);
+    const auto& tplan = planned.plan;
+
+    // F4: every level slice is overwritten by level-0 copy or mipmap_level_do.
+    auto pyramid = torch::empty({static_cast<int64_t>(tplan.pyramid_elements)}, tex.options());
+    pyramid.narrow(0, 0, tplan.meta[0].elements).copy_(tex.reshape({-1}));
+
+    std::vector<ascend_diffrast::mipmap::LevelPlan> lplans;
+    lplans.reserve(static_cast<size_t>(std::max<int32_t>(0, tplan.levels - 1)));
+    int64_t max_horiz = 0;
+    for (int32_t l = 0; l + 1 < tplan.levels; ++l) {
+        const auto& lm_in = tplan.meta[static_cast<size_t>(l)];
+        const auto level_planned = ascend_diffrast::mipmap::plan_level(lm_in.h, lm_in.w);
+        TORCH_CHECK(level_planned.ok(), "MIPMAP_PLAN_INVALID: ", level_planned.message);
+        max_horiz = std::max<int64_t>(max_horiz, static_cast<int64_t>(level_planned.plan.horizontal_elems));
+        lplans.push_back(level_planned.plan);
+    }
+    torch::Tensor workspace;
+    if (max_horiz > 0) {
+        workspace = torch::empty({max_horiz}, tex.options());
+    }
+
+    void* stream = current_npu_stream(tex);
+    for (int32_t l = 0; l + 1 < tplan.levels; ++l) {
+        const auto& lm_in = tplan.meta[static_cast<size_t>(l)];
+        const auto& lm_out = tplan.meta[static_cast<size_t>(l + 1)];
+        const auto& lplan = lplans[static_cast<size_t>(l)];
+
+        auto in_slice = pyramid.narrow(0, lm_in.offset, lm_in.elements);
+        auto out_slice = pyramid.narrow(0, lm_out.offset, lm_out.elements);
+        auto tables = get_mipmap_level_tables(lplan, tex.options(), /*need_bwd=*/false);
+
+        mipmap_level_do(
+            stream, blockDim, ptr_u8(in_slice), ptr_u8(workspace), ptr_u8(out_slice),
+            reinterpret_cast<uint8_t*>(tables.w_first.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.w_num.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.w_count.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.h_first.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.h_num.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.h_count.data_ptr<int32_t>()),
+            lm_in.h, lm_in.w, lplan.out_h, lplan.out_w, lplan.width.den, lplan.height.den);
+    }
+    return pyramid;
+}
+
+static torch::Tensor py_pullback_mipmap_pyramid(
+    const torch::Tensor& d_levels,
+    int32_t H,
+    int32_t W,
+    uint32_t blockDim) {
+    check_npu_fp32(d_levels, "d_levels");
+    TORCH_CHECK(blockDim >= 1 && blockDim <= 32, "blockDim must be in [1, 32]");
+
+    const auto planned = ascend_diffrast::trilinear::plan(H, W, 0);
+    TORCH_CHECK(planned.ok(), "TRILINEAR_PLAN_INVALID: ", planned.message);
+    const auto& tplan = planned.plan;
+    TORCH_CHECK(d_levels.dim() == 1 && d_levels.size(0) == tplan.pyramid_elements,
+                "d_levels length must match packed pyramid size ", tplan.pyramid_elements);
+
+    auto work = d_levels.clone();
+    std::vector<ascend_diffrast::mipmap::LevelPlan> lplans;
+    lplans.reserve(static_cast<size_t>(std::max<int32_t>(0, tplan.levels - 1)));
+    int64_t max_horiz = 0;
+    int64_t max_in_elems = 0;
+    for (int32_t l = 0; l + 1 < tplan.levels; ++l) {
+        const auto& lm_in = tplan.meta[static_cast<size_t>(l)];
+        const auto level_planned = ascend_diffrast::mipmap::plan_level(lm_in.h, lm_in.w);
+        TORCH_CHECK(level_planned.ok(), "MIPMAP_PLAN_INVALID: ", level_planned.message);
+        max_horiz = std::max<int64_t>(max_horiz, static_cast<int64_t>(level_planned.plan.horizontal_elems));
+        max_in_elems = std::max<int64_t>(max_in_elems, static_cast<int64_t>(lm_in.elements));
+        lplans.push_back(level_planned.plan);
+    }
+    torch::Tensor workspace;
+    torch::Tensor d_in_buf;
+    if (max_horiz > 0) {
+        workspace = torch::empty({max_horiz}, d_levels.options());
+        d_in_buf = torch::empty({max_in_elems}, d_levels.options());
+    }
+
+    for (int32_t l = tplan.levels - 2; l >= 0; --l) {
+        const auto& lm_in = tplan.meta[static_cast<size_t>(l)];
+        const auto& lm_out = tplan.meta[static_cast<size_t>(l + 1)];
+        const auto& lplan = lplans[static_cast<size_t>(l)];
+
+        auto grad_out_slice = work.narrow(0, lm_out.offset, lm_out.elements);
+        auto d_in_slice = d_in_buf.narrow(0, 0, lm_in.elements);
+        auto tables = get_mipmap_level_tables(lplan, d_levels.options(), /*need_bwd=*/true);
+
+        // Flush torch_npu's async task queue so the previous iteration's add_ is
+        // dispatched onto the ACL stream before the next raw AscendC kernel launch.
+        void* stream = current_npu_stream(d_levels);
+        mipmap_level_backward_do(
+            stream, blockDim, ptr_u8(grad_out_slice), ptr_u8(workspace), ptr_u8(d_in_slice),
+            reinterpret_cast<uint8_t*>(tables.w_inv_out.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.w_inv_num.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.w_inv_count.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.h_inv_out.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.h_inv_num.data_ptr<int32_t>()),
+            reinterpret_cast<uint8_t*>(tables.h_inv_count.data_ptr<int32_t>()),
+            lm_in.h, lm_in.w, lplan.out_h, lplan.out_w, lplan.width.den, lplan.height.den);
+
+        work.narrow(0, lm_in.offset, lm_in.elements).add_(d_in_slice);
+    }
+    return work.narrow(0, 0, tplan.meta[0].elements).reshape({3, H, W}).contiguous();
+}
+
+static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> resolve_lod_on_npu(
+    const std::optional<torch::Tensor>& lodOpt,
+    const std::optional<torch::Tensor>& uvDaOpt,
+    int32_t H,
+    int32_t W,
+    int64_t N) {
+    TORCH_CHECK(lodOpt.has_value() != uvDaOpt.has_value(),
+                "exactly one of lod or uv_da must be provided");
+    if (lodOpt.has_value()) {
+        const auto& lod = *lodOpt;
+        check_npu_fp32(lod, "lod");
+        TORCH_CHECK(lod.dim() == 1 && lod.size(0) == N, "lod must have shape [N]");
+        torch::Tensor empty_t;
+        return std::make_tuple(lod, empty_t, empty_t);
+    }
+    const auto& uv_da = *uvDaOpt;
+    check_npu_fp32(uv_da, "uv_da");
+    TORCH_CHECK(uv_da.dim() == 2 && uv_da.size(0) == 4 && uv_da.size(1) == N,
+                "uv_da must have shape [4, N]");
+    auto dudx = uv_da[0];
+    auto dudy = uv_da[1];
+    auto dvdx = uv_da[2];
+    auto dvdy = uv_da[3];
+    auto rx2 = (dudx * static_cast<float>(W)).square() + (dvdx * static_cast<float>(H)).square();
+    auto ry2 = (dudy * static_cast<float>(W)).square() + (dvdy * static_cast<float>(H)).square();
+    auto rho2 = torch::maximum(rx2, ry2);
+    auto safe_rho2 = torch::where(rho2 > 0.0f, rho2, torch::ones_like(rho2));
+    auto lod = torch::where(rho2 > 0.0f, 0.5f * torch::log2(safe_rho2), torch::zeros_like(rho2)).contiguous();
+    return std::make_tuple(lod, rx2, ry2);
+}
+
+static torch::Tensor py_trilinear_forward(
+    const torch::Tensor& pyramid,
+    int32_t H,
+    int32_t W,
+    const torch::Tensor& uv,
+    const torch::Tensor& triId,
+    const std::optional<torch::Tensor>& lodOpt,
+    const std::optional<torch::Tensor>& uvDaOpt,
+    int32_t boundaryMode,
+    uint32_t blockDim,
+    const std::optional<torch::Tensor>& triangles) {
+    if (triangles) {
+        check_npu_fp32(*triangles, "triangles");
+        TORCH_CHECK(triangles->device() == pyramid.device() && triangles->dim() == 3 &&
+                    triangles->size(1) == 3 && triangles->size(2) == 2 &&
+                    triangles->size(0) > 0 && triangles->size(0) <= INT32_MAX / 6,
+                    "Expected packed triangle UVs [T,3,2] on the pyramid device");
+    }
+    check_npu_fp32(pyramid, "pyramid");
+    check_npu_fp32(uv, "uv");
+    TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
+                triId.is_contiguous() && triId.scalar_type() == torch::kInt32,
+                "triId must be contiguous int32 on NPU");
+    TORCH_CHECK(uv.dim() == 2 && uv.size(0) == 2, "uv must have shape [2, N]");
+    const int64_t N = uv.size(1);
+    TORCH_CHECK(triId.dim() == 1 && triId.size(0) == N, "triId must have shape [N]");
+    TORCH_CHECK(boundaryMode == 0 || boundaryMode == 1, "boundaryMode must be 0 (wrap) or 1 (clamp)");
+    TORCH_CHECK(blockDim >= 1 && blockDim <= 32, "blockDim must be in [1, 32]");
+
+    const auto planned = ascend_diffrast::trilinear::plan(H, W, static_cast<uint64_t>(N));
+    TORCH_CHECK(planned.ok(), "TRILINEAR_PLAN_INVALID: ", planned.message);
+    const auto& tplan = planned.plan;
+    TORCH_CHECK(pyramid.dim() == 1 && pyramid.size(0) == tplan.pyramid_elements,
+                "pyramid length must match packed pyramid size ", tplan.pyramid_elements);
+
+    auto lod_tuple = resolve_lod_on_npu(lodOpt, uvDaOpt, H, W, N);
+    auto lod = std::get<0>(lod_tuple);
+
+    auto out = torch::empty({3, N}, pyramid.options());
+    if (N == 0) {
+        return out;
+    }
+
+    auto meta_tables = get_trilinear_meta_tables(H, W, tplan, pyramid.options(), /*need_bwd=*/false);
+    void* stream = current_npu_stream(pyramid);
+    launch_trilinear_forward(
+        stream, blockDim, ptr_u8(pyramid),
+        reinterpret_cast<uint8_t*>(meta_tables.d_dims.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(meta_tables.d_offsets.data_ptr<int32_t>()),
+        ptr_u8(uv), ptr_u8(lod), reinterpret_cast<uint8_t*>(triId.data_ptr<int32_t>()),
+        ptr_u8(out), tplan.levels, static_cast<int32_t>(N), boundaryMode,
+        triangles ? ptr_u8(*triangles) : ptr_u8(uv),
+        triangles ? static_cast<int32_t>(triangles->size(0)) : 0);
+    return out;
+}
+
+static std::tuple<torch::Tensor, torch::Tensor, std::optional<torch::Tensor>, std::optional<torch::Tensor>>
+py_trilinear_backward(
+    const torch::Tensor& pyramid,
+    int32_t H,
+    int32_t W,
+    const torch::Tensor& uv,
+    const torch::Tensor& triId,
+    const torch::Tensor& gradOut,
+    const std::optional<torch::Tensor>& lodOpt,
+    const std::optional<torch::Tensor>& uvDaOpt,
+    int32_t boundaryMode,
+    bool withLod,
+    uint32_t blockDim) {
+    check_npu_fp32(pyramid, "pyramid");
+    check_npu_fp32(uv, "uv");
+    check_npu_fp32(gradOut, "gradOut");
+    TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
+                triId.is_contiguous() && triId.scalar_type() == torch::kInt32,
+                "triId must be contiguous int32 on NPU");
+    TORCH_CHECK(uv.dim() == 2 && uv.size(0) == 2, "uv must have shape [2, N]");
+    const int64_t N = uv.size(1);
+    TORCH_CHECK(triId.dim() == 1 && triId.size(0) == N, "triId must have shape [N]");
+    TORCH_CHECK(gradOut.dim() == 2 && gradOut.size(0) == 3 && gradOut.size(1) == N,
+                "gradOut must have shape [3, N]");
+    TORCH_CHECK(boundaryMode == 0 || boundaryMode == 1, "boundaryMode must be 0 (wrap) or 1 (clamp)");
+    TORCH_CHECK(blockDim >= 1 && blockDim <= 32, "blockDim must be in [1, 32]");
+
+    const auto planned = ascend_diffrast::trilinear::plan(H, W, static_cast<uint64_t>(N));
+    TORCH_CHECK(planned.ok(), "TRILINEAR_PLAN_INVALID: ", planned.message);
+    const auto& tplan = planned.plan;
+    TORCH_CHECK(pyramid.dim() == 1 && pyramid.size(0) == tplan.pyramid_elements,
+                "pyramid length must match packed pyramid size ", tplan.pyramid_elements);
+
+    auto lod_tuple = resolve_lod_on_npu(lodOpt, uvDaOpt, H, W, N);
+    auto lod = std::get<0>(lod_tuple);
+    auto rx2 = std::get<1>(lod_tuple);
+    auto ry2 = std::get<2>(lod_tuple);
+
+    const bool need_lod_grad = withLod || uvDaOpt.has_value();
+    auto d_levels = torch::zeros({static_cast<int64_t>(tplan.pyramid_elements)}, pyramid.options());
+    // Every sample is written, including masked pixels. Keep packed padding zeroed.
+    auto d_uv = torch::empty({2, N}, pyramid.options());
+    std::optional<torch::Tensor> d_lod_ret = std::nullopt;
+    std::optional<torch::Tensor> d_uv_da_ret = std::nullopt;
+    if (N == 0) {
+        if (withLod) d_lod_ret = torch::zeros({0}, pyramid.options());
+        if (uvDaOpt.has_value()) d_uv_da_ret = torch::zeros({4, 0}, pyramid.options());
+        return std::make_tuple(d_levels, d_uv, d_lod_ret, d_uv_da_ret);
+    }
+
+    auto d_lod_buf = need_lod_grad ? torch::empty({N}, pyramid.options()) : torch::empty({1}, pyramid.options());
+    auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(pyramid.device());
+
+    auto p_tiles = torch::empty({N, 8}, i32_opts);
+    auto counts = torch::empty({32, static_cast<int64_t>(tplan.tiles_stride)}, i32_opts);
+    // The shared prefix kernel reads 32 rows, including inactive blocks.
+    if (blockDim < 32) counts.narrow(0, blockDim, 32 - blockDim).zero_();
+    auto write_off = torch::empty({32, static_cast<int64_t>(tplan.tiles_stride)}, i32_opts);
+    auto tile_off = torch::empty({static_cast<int64_t>(tplan.total_tiles) + 8}, i32_opts);
+    auto meta = torch::empty({8}, i32_opts);
+    auto bin_pixels = torch::empty({static_cast<int64_t>(tplan.max_bin_entries)}, i32_opts);
+
+    auto meta_tables = get_trilinear_meta_tables(H, W, tplan, pyramid.options(), /*need_bwd=*/true);
+
+    void* stream = current_npu_stream(pyramid);
+    trilinear_backward_do(
+        stream, blockDim, ptr_u8(pyramid),
+        reinterpret_cast<uint8_t*>(meta_tables.d_dims.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(meta_tables.d_offsets.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(meta_tables.d_ntx.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(meta_tables.d_tbase.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(meta_tables.d_tmeta.data_ptr<int32_t>()),
+        ptr_u8(uv), ptr_u8(lod),
+        reinterpret_cast<uint8_t*>(triId.data_ptr<int32_t>()),
+        ptr_u8(gradOut),
+        reinterpret_cast<uint8_t*>(p_tiles.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(counts.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(write_off.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(tile_off.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(meta.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(bin_pixels.data_ptr<int32_t>()),
+        ptr_u8(d_levels), ptr_u8(d_uv), ptr_u8(d_lod_buf),
+        tplan.levels, static_cast<int32_t>(N), tplan.total_tiles, tplan.tiles_stride,
+        static_cast<uint32_t>(tplan.max_bin_entries), boundaryMode, need_lod_grad ? 1 : 0);
+
+    if (withLod) {
+        d_lod_ret = d_lod_buf;
+    }
+    if (uvDaOpt.has_value()) {
+        const auto& uv_da = *uvDaOpt;
+        constexpr float kInvLn2 = 1.4426950408889634f;
+        auto rho2 = torch::maximum(rx2, ry2);
+        auto active_da = (rho2 > 0.0f) & (lod >= 0.0f) & (lod < static_cast<float>(tplan.levels - 1));
+        auto use_x = rx2 >= ry2;
+        auto denom_x = torch::where(use_x & active_da, rx2, torch::ones_like(rx2));
+        auto denom_y = torch::where((~use_x) & active_da, ry2, torch::ones_like(ry2));
+        auto scale_x = torch::where(use_x & active_da, d_lod_buf * kInvLn2 / denom_x, torch::zeros_like(d_lod_buf));
+        auto scale_y = torch::where((~use_x) & active_da, d_lod_buf * kInvLn2 / denom_y, torch::zeros_like(d_lod_buf));
+        auto d_dudx = scale_x * (static_cast<float>(W) * static_cast<float>(W) * uv_da[0]);
+        auto d_dvdx = scale_x * (static_cast<float>(H) * static_cast<float>(H) * uv_da[2]);
+        auto d_dudy = scale_y * (static_cast<float>(W) * static_cast<float>(W) * uv_da[1]);
+        auto d_dvdy = scale_y * (static_cast<float>(H) * static_cast<float>(H) * uv_da[3]);
+        d_uv_da_ret = torch::stack({d_dudx, d_dudy, d_dvdx, d_dvdy}, 0).contiguous();
+    }
+    return std::make_tuple(d_levels, d_uv, d_lod_ret, d_uv_da_ret);
+}
+
 PYBIND11_MODULE(_ascend_diffrast_c, m) {
     m.doc() = "Zero-copy Ascend C SIMD differentiable rasterization kernels for Ascend 910C + torch_npu";
     m.def("rasterize_fwd", &py_rasterize_fwd, "Ascend C SIMD rasterize forward");
@@ -317,6 +879,26 @@ PYBIND11_MODULE(_ascend_diffrast_c, m) {
     m.def("antialias_bwd", &py_antialias_bwd, "Ascend C SIMD antialias backward");
     m.def("texture_fwd", &py_texture_fwd, "Ascend C SIMD bilinear texture forward");
     m.def("texture_bwd", &py_texture_bwd, "Ascend C SIMD bilinear texture backward");
+    m.def("mipmap_level", &py_mipmap_level, py::arg("tex"), py::arg("block_dim") = 32,
+          "Experimental area-weighted NPOT mipmap forward for one level (NPU only)");
+    m.def("mipmap_level_backward", &py_mipmap_level_backward, py::arg("grad_out"), py::arg("h"),
+          py::arg("w"), py::arg("block_dim") = 32,
+          "Experimental adjoint of one area-weighted NPOT mipmap level (NPU only)");
+    m.def("build_mipmap_pyramid", &py_build_mipmap_pyramid, py::arg("tex"), py::arg("block_dim") = 32,
+          "Build packed 512B-aligned area-weighted NPOT mipmap pyramid on NPU");
+    m.def("pullback_mipmap_pyramid", &py_pullback_mipmap_pyramid, py::arg("d_levels"),
+          py::arg("h"), py::arg("w"), py::arg("block_dim") = 32,
+          "Pull back packed pyramid gradients to the base texture on NPU");
+    m.def("trilinear_forward", &py_trilinear_forward, py::arg("pyramid"), py::arg("h"), py::arg("w"),
+          py::arg("uv"), py::arg("tri_id"), py::arg("lod") = py::none(), py::arg("uv_da") = py::none(),
+          py::arg("boundary_mode") = 0, py::arg("block_dim") = 32,
+          py::arg("triangles") = py::none(),
+          "Trilinear forward sampling over a packed mipmap pyramid (NPU only)");
+    m.def("trilinear_backward", &py_trilinear_backward, py::arg("pyramid"), py::arg("h"), py::arg("w"),
+          py::arg("uv"), py::arg("tri_id"), py::arg("grad_out"), py::arg("lod") = py::none(),
+          py::arg("uv_da") = py::none(), py::arg("boundary_mode") = 0, py::arg("with_lod") = true,
+          py::arg("block_dim") = 32,
+          "Experimental trilinear backward over a packed mipmap pyramid (zero GM atomics, NPU only)");
 
     py::class_<RenderWorkspace>(m, "RenderWorkspace")
         .def(py::init<uint32_t, uint32_t, uint32_t, uint32_t, torch::Device>(),

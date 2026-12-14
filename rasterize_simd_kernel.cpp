@@ -153,6 +153,7 @@ public:
                 }
                 if (this->numTris > SIMD_TRI_BATCH) {
                     AscendC::DataCopy(triLocal, triGm[batchStart * SIMD_TRI_STRIDE], batchCount * SIMD_TRI_STRIDE);
+                    AscendC::PipeBarrier<PIPE_ALL>();
                 }
                 for (uint32_t bi = 0; bi < batchCount; ++bi) {
                     uint32_t t = batchStart + bi;
@@ -178,6 +179,7 @@ public:
                     }
 
                     float invArea = triLocal.GetValue(base + 6);
+                    if (invArea == 0.0f) continue;  // Degenerate triangle sentinel.
                     float qa = triLocal.GetValue(base + 7);
                     float qb = triLocal.GetValue(base + 8);
                     float qc = triLocal.GetValue(base + 9);
