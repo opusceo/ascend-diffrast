@@ -23,6 +23,8 @@ FORBIDDEN_TEXT = [p for p in os.environ.get("MIRROR_FORBIDDEN_TEXT", "").split()
 TOKEN = os.environ["ATOMGIT_TOKEN"].strip()
 GH_TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
 DRY = "--dry-run" in sys.argv
+if MODE == "replay" and not (FORBIDDEN_PATHS and FORBIDDEN_TEXT):
+    sys.exit("ERROR: replay mode requires MIRROR_FORBIDDEN_PATHS and MIRROR_FORBIDDEN_TEXT (repo secrets)")
 API = "https://api.atomgit.com/api/v5"
 
 

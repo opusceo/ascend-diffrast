@@ -43,5 +43,7 @@ jobs:
           MIRROR_ANCHORS: >-
             2fb9480e1c8d3873a5e64e3bfcf46aac692823db:90ce1b07dc5c41614d9fceaf54163838c9f3f7d0
             ec3bba3a002a1b862f49388ad565959ad169e9a4:91806a3172e328de54a50a3e3ef8563d6425d579
-          MIRROR_FORBIDDEN_PATHS: benchmarks/surgical_rag_4b_results.json
-          MIRROR_FORBIDDEN_TEXT: [redacted]
+            7246d628138903cd379bd1b729ef9025b6b79348:488522143527afce87d73dfb161347e85e2610f1
+          # Paths/text that must never reach AtomGit; kept in repo secrets so they are not in the tree.
+          MIRROR_FORBIDDEN_PATHS: ${{ secrets.MIRROR_FORBIDDEN_PATHS }}
+          MIRROR_FORBIDDEN_TEXT: ${{ secrets.MIRROR_FORBIDDEN_TEXT }}
