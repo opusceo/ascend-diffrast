@@ -214,10 +214,14 @@ if want != cur:
     if not DRY:
         http("PATCH", "%s/repos/%s" % (API, AG_REPO), TOKEN, dict(want, name=AG_REPO.split("/")[1]))
 # Topics -> AtomGit repo labels (project_labels).
-want_t = sorted(ghr.get("topics") or [])
+# AtomGit allows at most 5 repo labels; MIRROR_AG_LABELS picks which ones.
+want_t = sorted((os.environ.get("MIRROR_AG_LABELS", "").split() or ghr.get("topics") or [])[:5])
 cur_t = sorted((l.get("name") if isinstance(l, dict) else str(l)) for l in (agr.get("project_labels") or []))
 if want_t and want_t != cur_t:
     print("update AtomGit labels:", ",".join(want_t))
     if not DRY:
-        http("PUT", "%s/repos/%s/project_labels" % (API, AG_REPO), TOKEN, want_t)
+        try:
+            http("PUT", "%s/repos/%s/project_labels" % (API, AG_REPO), TOKEN, want_t)
+        except SystemExit:
+            print("WARNING: label update failed; continuing")
 print("done")

@@ -39,6 +39,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           AG_REPO: gcw_NydHJIdP/ascend-diffrast
           MIRROR_MODE: replay
+          MIRROR_AG_LABELS: ascend cann npu pytorch differentiable-rendering
           # GitHub commits rewritten on AtomGit (sensitive file removed) -> their AtomGit equivalents
           MIRROR_ANCHORS: >-
             2fb9480e1c8d3873a5e64e3bfcf46aac692823db:90ce1b07dc5c41614d9fceaf54163838c9f3f7d0
