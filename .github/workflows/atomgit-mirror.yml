@@ -1,0 +1,47 @@
+name: Mirror to AtomGit
+
+# Mirrors main, tags, releases (title + notes), description and topics to
+# https://atomgit.com/gcw_NydHJIdP/ascend-diffrast. Never force-pushes; never edits existing tags or releases.
+# Manual run: Actions -> Mirror to AtomGit -> Run workflow  (or: gh workflow run atomgit-mirror.yml)
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  release:
+    types: [published]
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: atomgit-mirror
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Sync to AtomGit
+        run: python3 .github/atomgit-mirror.py
+        env:
+          ATOMGIT_TOKEN: ${{ secrets.ATOMGIT_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AG_REPO: gcw_NydHJIdP/ascend-diffrast
+          MIRROR_MODE: replay
+          # GitHub commits rewritten on AtomGit (sensitive file removed) -> their AtomGit equivalents
+          MIRROR_ANCHORS: >-
+            2fb9480e1c8d3873a5e64e3bfcf46aac692823db:90ce1b07dc5c41614d9fceaf54163838c9f3f7d0
+            ec3bba3a002a1b862f49388ad565959ad169e9a4:91806a3172e328de54a50a3e3ef8563d6425d579
+          MIRROR_FORBIDDEN_PATHS: benchmarks/surgical_rag_4b_results.json
+          MIRROR_FORBIDDEN_TEXT: [redacted]
