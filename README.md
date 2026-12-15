@@ -12,6 +12,8 @@
 
 ## English
 
+**Get started:** [Build and install](#build-and-install) · [Examples and quickstart](#quickstart) · [Migration from nvdiffrast](docs/MIGRATION_NVDIFFRAST.md) · [Releases](https://github.com/opusceo/ascend-diffrast/releases)
+
 `ascend-diffrast` is an open-source, clean-room differentiable 3D triangle rasterizer and mipmapped texture engine written from scratch in native **Ascend C** (AI Vector SIMD) for **Huawei Ascend NPU** (Ascend 910C / CANN 9.0.0) with zero Python in the hot path (contains no code derived from NVIDIA `nvdiffrast`).
 
 ### What's New in v0.5.0 (Measured on Huawei Ascend 910C)
@@ -127,6 +129,8 @@ Hardware: Huawei Ascend 910C (`Ascend910_9362`, 32 AI Vector Cores), CANN 9.0.0,
 | Multi-view **`256×256 × 16`** (`4,050` tris, shared `512²` tex) | **`137.98 ms/step`** | **`7.60 Mpx/s`** · `104.5 / 136.0 MB` | `Trilinear Bwd` (`61.5%`) |
 | Multi-view **`512×512 × 8`** (`4,050` tris, shared `512²` tex) | **`237.62 ms/step`** | **`8.83 Mpx/s`** · `186.0 / 226.0 MB` | `Trilinear Bwd` (`63.8%`) |
 
+<a id="quickstart"></a>
+
 ### Quickstart & Self-Contained Examples (`examples/`)
 
 All examples use synthetic procedural data (zero external assets):
@@ -174,6 +178,8 @@ pred = dr.trilinear_texture(tex, uv_soa, rast, lod=lod, backend="v05",
 
 Migrating from `nvdiffrast`? See the [migration guide](docs/MIGRATION_NVDIFFRAST.md) ([中文](docs/MIGRATION_NVDIFFRAST_zh.md)).
 
+<a id="build-and-install"></a>
+
 ### Supported Environment Matrix & Build / Install
 
 | Component | Supported / Verified Configuration |
@@ -187,7 +193,7 @@ Migrating from `nvdiffrast`? See the [migration guide](docs/MIGRATION_NVDIFFRAST
 source "${ASCEND_HOME_PATH}/set_env.sh"
 python -m pip install --no-build-isolation --no-deps .
 python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.5.0
-python tests/npu_preflight.py                                                 # strict NPU preflight: 34 tests, 0 skips
+python tests/npu_preflight.py                                                 # strict NPU preflight: at least 34 tests, 0 skips
 ```
 
 ### Previous Releases (`v0.2.0` – `v0.2.2` & `v0.1.0`)
