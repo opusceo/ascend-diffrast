@@ -3,6 +3,13 @@
 All notable changes to `ascend-diffrast` are documented here.
 Quantitative claims cite a file in this package or the verified Ascend 910C experiment logs.
 
+## v0.6.0 — 2026-12-15
+
+- Multi-view PBR baking adds adjoint initialization, pull-push padding, Laplacian textures and VectorAdam for normals. See [the example](examples/pbr_bake_v06.py).
+- The v05 trilinear backend supports FP16/BF16 storage and optional UV gradients. SparseAA adds in-place delta updates.
+- The baker scales the adjoint learning rate by 0.15, divides it across pyramid levels and uses cosine decay. Best-state selection includes step zero and minimizes the configured objective. Novel-view PSNR can still decrease.
+- The Ascend 910C preflight passed 39/39 before the optimizer fix. The updated schedule and weighted training MSE benchmark have only been checked offline.
+
 ## v0.5.0 — 2026-12-15
 
 Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`.

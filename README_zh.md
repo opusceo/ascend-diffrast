@@ -6,7 +6,7 @@
 
 **[English](README.md) | [中文](README_zh.md)** · [`CHANGELOG.md`](CHANGELOG.md) · [`nvdiffrast` 迁移指南 (ZH)](docs/MIGRATION_NVDIFFRAST_zh.md) · [Migration (EN)](docs/MIGRATION_NVDIFFRAST.md)
 
-**最新版本：`v0.5.0`** — 在 `v0.4.0` Shared Postman / `33×33` Tile-Swizzled 三线性引擎基础上，新增通用 `C` 通道纹理与特征图（`[C, H, W]`，如 RGBA、PBR 材质、可学习特征）、面向大图集（`4096×4608` 及以上）的多轮分箱，以及 `> 32` 三角形网格的零原子 `dr.interpolate` 反向。已在 **华为昇腾 910C（CANN 9.0.0）** 实测验证：**37/37 NPU 测试 PASS**，**0 NaN/Inf**。
+**最新版本：`v0.6.0`** · [多视角 PBR 纹理烘焙](examples/pbr_bake_v06.py) 支持伴随初始化、拉普拉斯金字塔和混合精度存储。更新后的优化器仅经过离线测试。
 
 ---
 
@@ -147,7 +147,7 @@ python examples/quickstart_v03.py
 ```bash
 source "${ASCEND_HOME_PATH}/set_env.sh"
 python -m pip install --no-build-isolation --no-deps .
-python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.5.0
+python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.6.0
 python tests/npu_preflight.py                                                 # 严格 NPU 预检：34 项测试，0 跳过
 ```
 

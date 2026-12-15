@@ -206,10 +206,44 @@ static void test_interpolate_bwd_gt_32_tris() {
                 num_tris, C, worst_abs);
 }
 
+static void test_v06_step2_ub_and_storage_dtypes() {
+    const int32_t dtypes[] = {v05::kStorageFp32, v05::kStorageBf16, v05::kStorageFp16};
+    const int32_t channels[] = {1, 3, 4, 8, 16};
+    for (int32_t sd : dtypes) {
+        for (int32_t c : channels) {
+            for (bool need_uv : {true, false}) {
+                v05::Limits lim;
+                lim.storage_dtype = sd;
+                lim.need_grad_uv = need_uv;
+                auto r = v05::build_plan(2048, 2304, c, 8 * 512 * 512, v04::kWrap, lim);
+                check(r.ok(), "v06 plan ok for C in {1,3,4,8,16} and storage_dtype");
+                check(r.plan.ub_report.fits, "v06 UB budget <= 224 KiB");
+                check(r.plan.ub_report.bwd_fine_no_uv_ub_bytes < r.plan.ub_report.bwd_fine_ub_bytes || !need_uv,
+                      "need_grad_uv=false saves UB");
+                if (c == 16) {
+                    check(r.plan.fwd_vec_len == 64, "C=16 uses Adaptive VecLen=64");
+                } else {
+                    check(r.plan.fwd_vec_len == 256 || r.plan.fwd_vec_len == 64, "Adaptive VecLen valid");
+                }
+                if (sd != v05::kStorageFp32) {
+                    check((r.plan.tile_elems % 256) == 0, "16-bit tile_elems 512B aligned (256 elems)");
+                }
+            }
+        }
+    }
+    // Fail-closed C=32
+    v05::Limits lim32;
+    lim32.storage_dtype = v05::kStorageBf16;
+    auto r32 = v05::build_plan(512, 512, 32, 65536, v04::kWrap, lim32);
+    check(!r32.ok() && std::string(r32.message) == "TRILINEAR_V05_UB_BUDGET_EXCEEDED",
+          "C=32 fails closed on UB budget");
+}
+
 int main() {
     test_general_channels_and_ub_budgets();
     test_large_atlases_multipass_binning();
     test_interpolate_bwd_gt_32_tris();
+    test_v06_step2_ub_and_storage_dtypes();
     if (failures == 0) {
         std::printf("V05_PLAN_TESTS_OK\n");
         return 0;

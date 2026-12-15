@@ -59,7 +59,7 @@ class StrictResult(unittest.TextTestResult):
 
 def native_symbol_problems(torch, torch_npu, dr, extension):
     problems = []
-    if getattr(dr, "__version__", None) != "0.5.0":
+    if getattr(dr, "__version__", None) != "0.6.0":
         problems.append(f"unexpected package version {getattr(dr, '__version__', None)!r}")
     if not callable(getattr(dr, "get_trilinear_backend", None)) or dr.get_trilinear_backend() != "v03":
         problems.append("default trilinear backend is not v03")

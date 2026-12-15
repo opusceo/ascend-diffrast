@@ -6,7 +6,7 @@
 
 **[English](#english) | [中文](#中文)** · [`README_zh.md`](README_zh.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`nvdiffrast` Migration (EN)](docs/MIGRATION_NVDIFFRAST.md) · [迁移指南 (ZH)](docs/MIGRATION_NVDIFFRAST_zh.md)
 
-**Latest release: `v0.5.0`** — general `C`-channel textures and feature maps (`[C, H, W]`, e.g. RGBA, PBR material stacks, learned features), multi-pass binning for large texture atlases (`4096×4608` and beyond) and an atomic-free `dr.interpolate` backward for meshes with more than 32 triangles, on top of the `v0.4.0` Shared Postman / `33×33` tile-swizzled trilinear engine. Verified live on **Huawei Ascend 910C (CANN 9.0.0)**: **37/37 NPU tests PASS**, **0 NaN/Inf**.
+**Latest release: `v0.6.0`** · [Multi-view PBR baking](examples/pbr_bake_v06.py) with adjoint initialization, Laplacian textures and mixed precision storage. The updated optimizer has only been tested offline.
 
 ---
 
@@ -192,7 +192,7 @@ Migrating from `nvdiffrast`? See the [migration guide](docs/MIGRATION_NVDIFFRAST
 ```bash
 source "${ASCEND_HOME_PATH}/set_env.sh"
 python -m pip install --no-build-isolation --no-deps .
-python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.5.0
+python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.6.0
 python tests/npu_preflight.py                                                 # strict NPU preflight: at least 34 tests, 0 skips
 ```
 

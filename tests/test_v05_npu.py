@@ -116,6 +116,69 @@ class V05NpuTests(unittest.TestCase):
             self.assertEqual(float(rast.grad[0].detach().cpu()[~valid].abs().max().item()), 0.0)
             self.assertEqual(float(rast.grad[1].detach().cpu()[~valid].abs().max().item()), 0.0)
 
+    def test_need_grad_uv_false_and_storage_dtypes_parity(self):
+        dev = torch.device("npu:0")
+        c, h, w, n = 8, 64, 64, 4096
+        torch.manual_seed(123)
+        tex_base = torch.rand((c, h, w), device=dev, dtype=torch.float32)
+        uv = torch.rand((2, n), device=dev, dtype=torch.float32)  # requires_grad=False
+        lod = torch.full((n,), 0.75, device=dev, dtype=torch.float32)
+        rast = torch.zeros((4, n), device=dev, dtype=torch.float32)
+        rast[3] = 1.0
+        g_out = torch.rand((c, n), device=dev, dtype=torch.float32)
+
+        # need_grad_uv=False vs need_grad_uv=True (uv with requires_grad=True)
+        t_no_uv = tex_base.clone().requires_grad_(True)
+        out_no_uv = dr.trilinear_texture(t_no_uv, uv, rast, lod=lod, boundary_mode="wrap", backend="v05")
+        (g_tex_no_uv,) = torch.autograd.grad(out_no_uv, t_no_uv, g_out)
+
+        t_with_uv = tex_base.clone().requires_grad_(True)
+        uv_req = uv.clone().requires_grad_(True)
+        out_with_uv = dr.trilinear_texture(t_with_uv, uv_req, rast, lod=lod, boundary_mode="wrap", backend="v05")
+        (g_tex_with_uv, _) = torch.autograd.grad(out_with_uv, (t_with_uv, uv_req), g_out)
+
+        err_tex = float((g_tex_no_uv - g_tex_with_uv).abs().max().cpu().item())
+        self.assertLessEqual(err_tex, 1e-6)
+
+        # bf16 / fp16 storage_dtype parity vs fp32
+        for dtype_name, tol in (("fp16", 2e-2), ("bf16", 3e-2)):
+            t_mp = tex_base.clone().requires_grad_(True)
+            out_mp = dr.trilinear_texture(
+                t_mp, uv, rast, lod=lod, boundary_mode="wrap", backend="v05", storage_dtype=dtype_name
+            )
+            (g_tex_mp,) = torch.autograd.grad(out_mp, t_mp, g_out)
+            self.assertEqual(int(torch.isnan(out_mp).sum() + torch.isinf(out_mp).sum()), 0)
+            self.assertEqual(int(torch.isnan(g_tex_mp).sum() + torch.isinf(g_tex_mp).sum()), 0)
+            self.assertLessEqual(float((out_mp - out_no_uv).abs().max().cpu().item()), tol)
+            self.assertLessEqual(float((g_tex_mp - g_tex_no_uv).abs().max().cpu().item()), tol)
+
+    def test_f3_inplace_delta_sparse_aa_parity(self):
+        dev = torch.device("npu:0")
+        h, w = 64, 64
+        pos = torch.tensor(
+            [[-0.6, -0.6, 0.5, 1.0], [0.6, -0.6, 0.5, 1.0], [0.0, 0.7, 0.5, 1.0]],
+            device=dev, dtype=torch.float32, requires_grad=True,
+        )
+        tri = torch.tensor([[0, 1, 2]], device=dev, dtype=torch.int32)
+        v_col = torch.tensor([[1.0, 0.2, 0.1], [0.1, 1.0, 0.2], [0.2, 0.1, 1.0]], device=dev, dtype=torch.float32, requires_grad=True)
+
+        rast = dr.rasterize(pos, tri, (h, w))
+        img_ref = dr.interpolate(v_col, rast, tri, (h, w))
+        out_ref = dr.antialias(img_ref, rast, pos, tri, (h, w), inplace_delta=False)
+        g_out = torch.ones_like(out_ref)
+        g_pos_ref, g_col_ref = torch.autograd.grad(out_ref, (pos, v_col), g_out)
+
+        pos2 = pos.detach().clone().requires_grad_(True)
+        v_col2 = v_col.detach().clone().requires_grad_(True)
+        rast2 = dr.rasterize(pos2, tri, (h, w))
+        img_f3 = dr.interpolate(v_col2, rast2, tri, (h, w))
+        out_f3 = dr.antialias(img_f3, rast2, pos2, tri, (h, w), inplace_delta=True)
+        g_pos_f3, g_col_f3 = torch.autograd.grad(out_f3, (pos2, v_col2), g_out)
+
+        self.assertLessEqual(float((out_f3 - out_ref).abs().max().cpu().item()), 1e-6)
+        self.assertLessEqual(float((g_col_f3 - g_col_ref).abs().max().cpu().item()), 1e-5)
+        self.assertLessEqual(float((g_pos_f3 - g_pos_ref).abs().max().cpu().item()), 5e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

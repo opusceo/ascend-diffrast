@@ -37,10 +37,19 @@ constexpr int32_t kUbBatchPixels = 256;
 constexpr uint64_t kDefaultCoarseBudgetBytes = v04::kDefaultCoarseBudgetBytes; // 80 KiB
 constexpr uint64_t kDefaultMaxWorkspaceBytes = 4ull << 30;  // 4 GiB for large atlases
 
-inline int32_t tile_total_elems(int32_t channels) {
-    // 512B DMA aligned (128 FP32 elements) per [C, 33, 33] swizzled tile.
+constexpr int32_t kStorageFp32 = 0;
+constexpr int32_t kStorageBf16 = 1;
+constexpr int32_t kStorageFp16 = 2;
+
+inline uint64_t storage_elem_bytes(int32_t storage_dtype) {
+    return (storage_dtype == kStorageBf16 || storage_dtype == kStorageFp16) ? 2ull : 4ull;
+}
+
+inline int32_t tile_total_elems(int32_t channels, int32_t storage_dtype = kStorageFp32) {
+    // 512B DMA aligned per [C, 33, 33] swizzled tile: 128 elems for FP32, 256 elems for BF16/FP16.
+    const uint64_t align_elems = (storage_elem_bytes(storage_dtype) == 2ull) ? 256u : 128u;
     return static_cast<int32_t>(v04::align_up_u64(
-        static_cast<uint64_t>(channels) * static_cast<uint64_t>(kTileChanStride), 128u));
+        static_cast<uint64_t>(channels) * static_cast<uint64_t>(kTileChanStride), align_elems));
 }
 
 inline int32_t halo_strip_total_elems(int32_t channels) {
@@ -48,25 +57,59 @@ inline int32_t halo_strip_total_elems(int32_t channels) {
     return channels * kHaloStripPerChan;
 }
 
-inline uint64_t estimate_fwd_fine_ub_bytes(int32_t channels) {
-    const uint64_t tile_bytes = static_cast<uint64_t>(tile_total_elems(channels)) * sizeof(float);
-    // Batch buffers: u, v, lod + C output channels (256 px each)
-    const uint64_t batch_bytes =
-        static_cast<uint64_t>(3 + channels) * static_cast<uint64_t>(kUbBatchPixels) * sizeof(float);
-    return tile_bytes + batch_bytes + kKernelScratchUbBytes;
+inline int32_t choose_fwd_vec_len(int32_t channels, int32_t storage_dtype = kStorageFp32, uint64_t ub_limit_bytes = kSafeUbBytes) {
+    const uint64_t fp32_tile_bytes = static_cast<uint64_t>(tile_total_elems(channels, storage_dtype)) * sizeof(float);
+    const uint64_t raw_tile_bytes = (storage_elem_bytes(storage_dtype) == 2ull) ? (fp32_tile_bytes / 2ull) : 0ull;
+    const uint64_t fixed = fp32_tile_bytes + raw_tile_bytes + kKernelScratchUbBytes;
+    const uint64_t per_px = static_cast<uint64_t>(11 + channels) * sizeof(float);
+    if (fixed + 256ull * per_px <= ub_limit_bytes && channels <= 8) {
+        return 256;
+    }
+    return 64;
 }
 
-inline uint64_t estimate_bwd_fine_ub_bytes(int32_t channels) {
-    const uint64_t tile_bytes = static_cast<uint64_t>(tile_total_elems(channels)) * sizeof(float);
-    const uint64_t halo_bytes = static_cast<uint64_t>(halo_strip_total_elems(channels)) * sizeof(float);
-    // Double tile (swizzled tex + d_tile), halo strip, and batch buffers (u, v, lod, d_u, d_v, d_lod + C grad_out)
+inline uint64_t estimate_fwd_fine_ub_bytes(
+    int32_t channels,
+    int32_t storage_dtype = kStorageFp32,
+    int32_t vec_len = -1) {
+    if (vec_len <= 0) {
+        vec_len = choose_fwd_vec_len(channels, storage_dtype);
+    }
+    const uint64_t tile_bytes = static_cast<uint64_t>(tile_total_elems(channels, storage_dtype)) * sizeof(float);
+    const uint64_t raw_tile_bytes = (storage_elem_bytes(storage_dtype) == 2ull) ? (tile_bytes / 2ull) : 0ull;
+    // Batch buffers: u, v, lod + 4 byte offsets + 4 bilinear weights + C output channels
     const uint64_t batch_bytes =
-        static_cast<uint64_t>(6 + channels) * static_cast<uint64_t>(kUbBatchPixels) * sizeof(float);
+        static_cast<uint64_t>(11 + channels) * static_cast<uint64_t>(vec_len) * sizeof(float);
+    return tile_bytes + raw_tile_bytes + batch_bytes + kKernelScratchUbBytes;
+}
+
+inline uint64_t estimate_bwd_fine_ub_bytes(
+    int32_t channels,
+    bool need_grad_uv = true,
+    int32_t storage_dtype = kStorageFp32) {
+    const uint64_t tile_bytes = static_cast<uint64_t>(tile_total_elems(channels, storage_dtype)) * sizeof(float);
+    const uint64_t halo_bytes = static_cast<uint64_t>(halo_strip_total_elems(channels)) * sizeof(float);
+    if (!need_grad_uv) {
+        // Grad-only fast-path: 0 forward texture in UB, precomputed (idx00, w00..w11) + C grad_out.
+        const uint64_t batch_bytes =
+            static_cast<uint64_t>(6 + channels) * static_cast<uint64_t>(kUbBatchPixels) * sizeof(float);
+        return tile_bytes + halo_bytes + batch_bytes + kKernelScratchUbBytes;
+    }
+    // Full path: double tile (tex_ub + dtex_ub; 16-bit Cast reuses dtex_ub before zeroing), halo, precomputed idx/w + uv grads.
+    const uint64_t batch_bytes =
+        static_cast<uint64_t>(12 + channels) * static_cast<uint64_t>(kUbBatchPixels) * sizeof(float);
     return 2ull * tile_bytes + halo_bytes + batch_bytes + kKernelScratchUbBytes;
 }
 
-inline uint64_t estimate_bwd_coarse_ub_bytes(int32_t channels, uint64_t coarse_budget_bytes) {
-    // Double coarse resident buffer (tex + d_tex) + batch (u, v, lod, d_u, d_v, d_lod + C grad_out) + scratch
+inline uint64_t estimate_bwd_coarse_ub_bytes(
+    int32_t channels,
+    uint64_t coarse_budget_bytes,
+    bool need_grad_uv = true) {
+    if (!need_grad_uv) {
+        const uint64_t batch_bytes =
+            static_cast<uint64_t>(1 + channels) * static_cast<uint64_t>(kUbBatchPixels) * sizeof(float);
+        return coarse_budget_bytes + batch_bytes + kKernelScratchUbBytes;
+    }
     const uint64_t batch_bytes =
         static_cast<uint64_t>(6 + channels) * static_cast<uint64_t>(kUbBatchPixels) * sizeof(float);
     return 2ull * coarse_budget_bytes + batch_bytes + kKernelScratchUbBytes;
@@ -79,6 +122,8 @@ struct Limits {
     uint64_t ub_limit_bytes = kSafeUbBytes;
     uint64_t max_elements = 1ull << 30;
     uint64_t max_workspace_bytes = kDefaultMaxWorkspaceBytes;
+    int32_t storage_dtype = kStorageFp32;
+    bool need_grad_uv = true;
 };
 
 struct LevelMeta {
@@ -110,8 +155,13 @@ struct UbBudgetReport {
     uint64_t fwd_fine_ub_bytes = 0;
     uint64_t bwd_fine_ub_bytes = 0;
     uint64_t bwd_coarse_ub_bytes = 0;
+    uint64_t bwd_fine_no_uv_ub_bytes = 0;
+    uint64_t bwd_coarse_no_uv_ub_bytes = 0;
     uint64_t tile_swizzled_bytes = 0;
     uint64_t halo_strip_bytes = 0;
+    int32_t fwd_vec_len = 256;
+    int32_t storage_dtype = kStorageFp32;
+    bool need_grad_uv = true;
     bool fits = false;
 };
 
@@ -121,6 +171,8 @@ struct Plan {
     int32_t channels = 3;
     int32_t levels = 0;
     int32_t boundary = v04::kWrap;
+    int32_t storage_dtype = kStorageFp32;
+    int32_t fwd_vec_len = 256;
     int32_t coarse_start_level = 0;
     int32_t tile_elems = 0;
     int32_t halo_strip_elems = 0;
@@ -215,14 +267,30 @@ inline Result build_plan(
         return res;
     }
 
+    if (limits.storage_dtype != kStorageFp32 &&
+        limits.storage_dtype != kStorageBf16 &&
+        limits.storage_dtype != kStorageFp16) {
+        res.status = 1;
+        res.message = "TRILINEAR_V05_INVALID_STORAGE_DTYPE";
+        return res;
+    }
+
     // Check UB budgets before allocating or planning.
+    const int32_t vec_len = choose_fwd_vec_len(channels, limits.storage_dtype, limits.ub_limit_bytes);
     UbBudgetReport ub;
     ub.ub_limit_bytes = limits.ub_limit_bytes;
-    ub.tile_swizzled_bytes = static_cast<uint64_t>(tile_total_elems(channels)) * sizeof(float);
+    ub.fwd_vec_len = vec_len;
+    ub.storage_dtype = limits.storage_dtype;
+    ub.need_grad_uv = limits.need_grad_uv;
+    ub.tile_swizzled_bytes =
+        static_cast<uint64_t>(tile_total_elems(channels, limits.storage_dtype)) *
+        storage_elem_bytes(limits.storage_dtype);
     ub.halo_strip_bytes = static_cast<uint64_t>(halo_strip_total_elems(channels)) * sizeof(float);
-    ub.fwd_fine_ub_bytes = estimate_fwd_fine_ub_bytes(channels);
-    ub.bwd_fine_ub_bytes = estimate_bwd_fine_ub_bytes(channels);
-    ub.bwd_coarse_ub_bytes = estimate_bwd_coarse_ub_bytes(channels, limits.coarse_budget_bytes);
+    ub.fwd_fine_ub_bytes = estimate_fwd_fine_ub_bytes(channels, limits.storage_dtype, vec_len);
+    ub.bwd_fine_ub_bytes = estimate_bwd_fine_ub_bytes(channels, limits.need_grad_uv, limits.storage_dtype);
+    ub.bwd_coarse_ub_bytes = estimate_bwd_coarse_ub_bytes(channels, limits.coarse_budget_bytes, limits.need_grad_uv);
+    ub.bwd_fine_no_uv_ub_bytes = estimate_bwd_fine_ub_bytes(channels, false, limits.storage_dtype);
+    ub.bwd_coarse_no_uv_ub_bytes = estimate_bwd_coarse_ub_bytes(channels, limits.coarse_budget_bytes, false);
     ub.fits = (ub.fwd_fine_ub_bytes <= ub.ub_limit_bytes) &&
               (ub.bwd_fine_ub_bytes <= ub.ub_limit_bytes) &&
               (ub.bwd_coarse_ub_bytes <= ub.ub_limit_bytes);
@@ -243,8 +311,10 @@ inline Result build_plan(
     plan.channels = channels;
     plan.levels = levels;
     plan.boundary = boundary;
+    plan.storage_dtype = limits.storage_dtype;
+    plan.fwd_vec_len = vec_len;
     plan.coarse_start_level = coarse_start;
-    plan.tile_elems = tile_total_elems(channels);
+    plan.tile_elems = tile_total_elems(channels, limits.storage_dtype);
     plan.halo_strip_elems = halo_strip_total_elems(channels);
     plan.ub_report = ub;
     plan.meta.resize(levels);
@@ -431,7 +501,7 @@ inline Result build_plan(
         (sample_count * 4ull * sizeof(int32_t)) +
         (sample_count * sizeof(float));
     const uint64_t csr_payload_bytes = max_entries * 3ull * sizeof(float);
-    const uint64_t swizzled_bytes = swizzled_off * sizeof(float);
+    const uint64_t swizzled_bytes = swizzled_off * storage_elem_bytes(limits.storage_dtype);
     const uint64_t halo_bytes = halo_elems_u64 * sizeof(float);
     const uint64_t split_d_interior_bytes =
         static_cast<uint64_t>(std::max<int32_t>(1, slot_cursor)) *

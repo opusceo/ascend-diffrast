@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from typing import Tuple
 
@@ -151,23 +151,40 @@ class _AntialiasFn(torch.autograd.Function):
         H: int,
         W: int,
         block_dim: int,
+        inplace_delta: bool = False,
     ):
         tri_i64 = tri.to(torch.int64)
         packed = _pack_triangles(pos.detach(), tri_i64, H, W)
+        ctx.H, ctx.W, ctx.block_dim, ctx.inplace_delta = H, W, block_dim, bool(inplace_delta)
+        if inplace_delta:
+            if not img_soa.is_contiguous():
+                raise ValueError("inplace_delta=True requires a contiguous img_soa tensor")
+            out_soa, active_edges, core_counts, delta_buf = _C.antialias_sparse_delta_fwd(
+                img_soa, rast_soa.contiguous(), packed, H, W, block_dim, 8192
+            )
+            ctx.mark_dirty(img_soa)
+            ctx.save_for_backward(pos, tri_i64, packed, active_edges, core_counts, delta_buf)
+            return out_soa
         out_soa = _C.antialias_fwd(img_soa.contiguous(), rast_soa.contiguous(), packed, H, W, block_dim)
         ctx.save_for_backward(img_soa, rast_soa, pos, tri_i64, packed)
-        ctx.H, ctx.W, ctx.block_dim = H, W, block_dim
         return out_soa
 
     @staticmethod
     def backward(ctx, grad_out_soa: torch.Tensor):
-        img_soa, rast_soa, pos, tri_i64, packed = ctx.saved_tensors
         H, W, block_dim = ctx.H, ctx.W, ctx.block_dim
+        if ctx.inplace_delta:
+            pos, tri_i64, packed, active_edges, core_counts, delta_buf = ctx.saved_tensors
+            d_img_soa, d_tri_screen = _C.antialias_sparse_delta_bwd(
+                grad_out_soa.contiguous(), packed, active_edges, core_counts, delta_buf, H, W, block_dim
+            )
+            g_pos_aa = _screen_grad_to_clip_grad(pos, tri_i64, d_tri_screen, H, W)
+            return d_img_soa, None, g_pos_aa, None, None, None, None, None
+        img_soa, rast_soa, pos, tri_i64, packed = ctx.saved_tensors
         d_img_soa, d_tri_screen = _C.antialias_bwd(
             grad_out_soa.contiguous(), img_soa.contiguous(), rast_soa.contiguous(), packed, H, W, block_dim
         )
         g_pos_aa = _screen_grad_to_clip_grad(pos, tri_i64, d_tri_screen, H, W)
-        return d_img_soa, None, g_pos_aa, None, None, None, None
+        return d_img_soa, None, g_pos_aa, None, None, None, None, None
 
 
 def rasterize(
@@ -199,14 +216,34 @@ def antialias(
     tri: torch.Tensor,
     resolution: Tuple[int, int],
     block_dim: int = 32,
+    inplace_delta: bool = False,
 ) -> torch.Tensor:
     H, W = int(resolution[0]), int(resolution[1])
-    return _AntialiasFn.apply(img_soa, rast_soa, pos, tri, H, W, block_dim)
+    return _AntialiasFn.apply(img_soa, rast_soa, pos, tri, H, W, block_dim, bool(inplace_delta))
 
 
 from .fused import FusedRenderFunction, RenderWorkspace, fused_render  # noqa: E402
 from .texture import texture  # noqa: E402
 from .autopilot import hybrid_autopilot
+from . import baking  # noqa: E402
+from .baking import (  # noqa: E402
+    CameraBatch,
+    LaplacianTexturePyramid,
+    MultiViewPBRBaker,
+    PBRChannelSpec,
+    PreparedGeometry,
+    VectorAdam,
+    adjoint_warm_start,
+    compute_view_weights,
+    export_glb,
+    export_pbr_maps,
+    filter_triangles_for_view,
+    prepare_multiview_geometry,
+    pull_push_uv_pad,
+    unpack_pbr_atlas,
+    uv_tv_loss,
+    view_weighted_loss,
+)
 from .mipmap import (  # noqa: E402
     CLAMP,
     WRAP,
@@ -247,5 +284,22 @@ __all__ = [
     "RenderWorkspace",
     "FusedRenderFunction",
     "fused_render",
+    "baking",
+    "PBRChannelSpec",
+    "CameraBatch",
+    "PreparedGeometry",
+    "LaplacianTexturePyramid",
+    "VectorAdam",
+    "MultiViewPBRBaker",
+    "compute_view_weights",
+    "view_weighted_loss",
+    "adjoint_warm_start",
+    "pull_push_uv_pad",
+    "uv_tv_loss",
+    "filter_triangles_for_view",
+    "prepare_multiview_geometry",
+    "unpack_pbr_atlas",
+    "export_pbr_maps",
+    "export_glb",
     "__version__",
 ]

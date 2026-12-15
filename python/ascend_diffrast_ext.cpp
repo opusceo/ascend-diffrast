@@ -220,7 +220,9 @@ extern "C" void trilinear_v05_forward_do(
     int32_t n,
     int32_t max_entries,
     int32_t boundary,
-    int32_t run_postman);
+    int32_t run_postman,
+    int32_t storage_dtype,
+    int32_t fwd_vec_len);
 
 extern "C" void trilinear_v05_backward_do(
     void* stream,
@@ -260,7 +262,37 @@ extern "C" void trilinear_v05_backward_do(
     int32_t total_tasks,
     int32_t n,
     int32_t max_entries,
-    int32_t boundary);
+    int32_t boundary,
+    int32_t need_grad_uv,
+    int32_t storage_dtype);
+
+extern "C" void launch_antialias_fwd_sparse_delta(
+    void* stream,
+    uint32_t blockDim,
+    uint8_t* img_inplace_gm,
+    uint8_t* rast_gm,
+    uint8_t* tri_gm,
+    uint8_t* active_edges_gm,
+    uint8_t* core_counts_gm,
+    uint8_t* delta_buf_gm,
+    int32_t H,
+    int32_t W,
+    int32_t numTris,
+    int32_t max_edges_per_core);
+
+extern "C" void launch_antialias_bwd_sparse_delta(
+    void* stream,
+    uint32_t blockDim,
+    uint8_t* d_img_inplace_gm,
+    uint8_t* tri_gm,
+    uint8_t* active_edges_gm,
+    uint8_t* core_counts_gm,
+    uint8_t* delta_buf_gm,
+    uint8_t* partial_tri_gm,
+    int32_t H,
+    int32_t W,
+    int32_t numTris,
+    int32_t max_edges_per_core);
 
 extern "C" void launch_trilinear_forward(
     void* stream,
@@ -405,6 +437,10 @@ static inline void check_npu_fp32(const torch::Tensor& t, const char* name) {
 
 static inline uint8_t* ptr_u8(const torch::Tensor& t) {
     return reinterpret_cast<uint8_t*>(t.data_ptr<float>());
+}
+
+static inline uint8_t* ptr_any_u8(const torch::Tensor& t) {
+    return reinterpret_cast<uint8_t*>(t.data_ptr());
 }
 
 static inline uint8_t* ptr_i32_u8(const torch::Tensor& t) {
@@ -573,6 +609,61 @@ static std::tuple<torch::Tensor, torch::Tensor> py_antialias_bwd(
         blockDim, stream, ptr_u8(dOutSoA), ptr_u8(imgSoA), ptr_u8(rastSoA),
         ptr_u8(triParams), ptr_u8(dImgSoA), ptr_u8(partialTri), H, W, numTris);
     return std::make_tuple(dImgSoA, partialTri.sum(0));
+}
+
+static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> py_antialias_sparse_delta_fwd(
+    torch::Tensor imgSoA,
+    const torch::Tensor& rastSoA,
+    const torch::Tensor& triParams,
+    uint32_t H,
+    uint32_t W,
+    uint32_t blockDim,
+    int32_t maxEdgesPerCore) {
+    check_npu_fp32(imgSoA, "imgSoA");
+    check_npu_fp32(rastSoA, "rastSoA");
+    check_npu_fp32(triParams, "triParams");
+    uint32_t numTris = static_cast<uint32_t>(triParams.size(0));
+    int32_t max_edges = std::max<int32_t>(256, maxEdgesPerCore);
+
+    auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(imgSoA.device());
+    auto active_edges = torch::empty({static_cast<int64_t>(blockDim), max_edges, 8}, i32_opts);
+    auto core_counts = torch::zeros({static_cast<int64_t>(blockDim) * 16}, i32_opts);
+    auto delta_buf = torch::empty({static_cast<int64_t>(blockDim), max_edges, 8}, imgSoA.options());
+
+    void* stream = current_npu_stream(imgSoA);
+    launch_antialias_fwd_sparse_delta(
+        stream, blockDim, ptr_u8(imgSoA), ptr_u8(rastSoA), ptr_u8(triParams),
+        reinterpret_cast<uint8_t*>(active_edges.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(core_counts.data_ptr<int32_t>()),
+        ptr_u8(delta_buf), static_cast<int32_t>(H), static_cast<int32_t>(W),
+        static_cast<int32_t>(numTris), max_edges);
+    return std::make_tuple(imgSoA, active_edges, core_counts, delta_buf);
+}
+
+static std::tuple<torch::Tensor, torch::Tensor> py_antialias_sparse_delta_bwd(
+    torch::Tensor dOutSoAInplace,
+    const torch::Tensor& triParams,
+    const torch::Tensor& activeEdges,
+    const torch::Tensor& coreCounts,
+    const torch::Tensor& deltaBuf,
+    uint32_t H,
+    uint32_t W,
+    uint32_t blockDim) {
+    check_npu_fp32(dOutSoAInplace, "dOutSoAInplace");
+    check_npu_fp32(triParams, "triParams");
+    check_npu_fp32(deltaBuf, "deltaBuf");
+    uint32_t numTris = static_cast<uint32_t>(triParams.size(0));
+    int32_t max_edges = static_cast<int32_t>(activeEdges.size(1));
+    auto partialTri = torch::zeros({static_cast<int64_t>(blockDim), static_cast<int64_t>(numTris), 16}, dOutSoAInplace.options());
+    void* stream = current_npu_stream(dOutSoAInplace);
+    launch_antialias_bwd_sparse_delta(
+        stream, blockDim, ptr_u8(dOutSoAInplace), ptr_u8(triParams),
+        reinterpret_cast<uint8_t*>(activeEdges.data_ptr<int32_t>()),
+        reinterpret_cast<uint8_t*>(coreCounts.data_ptr<int32_t>()),
+        ptr_u8(deltaBuf), ptr_u8(partialTri),
+        static_cast<int32_t>(H), static_cast<int32_t>(W),
+        static_cast<int32_t>(numTris), max_edges);
+    return std::make_tuple(dOutSoAInplace, partialTri.sum(0));
 }
 
 static torch::Tensor py_texture_fwd(
@@ -1717,6 +1808,7 @@ struct TrilinearV05PlanCache {
     int32_t channels = 3;
     int64_t N = 0;
     int32_t boundary = 0;
+    int32_t storage_dtype = 0;
     uint64_t coarse_budget_bytes = ascend_diffrast::trilinear_v05::kDefaultCoarseBudgetBytes;
     torch::Device device = torch::Device(torch::kCPU);
     ascend_diffrast::trilinear_v05::Plan plan;
@@ -1768,11 +1860,13 @@ static std::shared_ptr<TrilinearV05PlanCache> py_create_trilinear_v05_plan_cache
     const torch::Device& dev,
     int32_t boundaryMode,
     uint64_t coarseBudgetBytes,
-    bool frozenGeometry) {
+    bool frozenGeometry,
+    int32_t storageDtype = 0) {
     TORCH_CHECK(dev.type() == c10::DeviceType::PrivateUse1,
                 "TRILINEAR_V05_NPU_UNAVAILABLE: PrivateUse1 NPU device required");
     ascend_diffrast::trilinear_v05::Limits lim;
     lim.coarse_budget_bytes = coarseBudgetBytes;
+    lim.storage_dtype = storageDtype;
     const auto planned = ascend_diffrast::trilinear_v05::build_plan(
         H, W, channels, static_cast<uint64_t>(N), boundaryMode, lim);
     TORCH_CHECK(planned.ok(), "TRILINEAR_V05_PLAN_INVALID: ", planned.message);
@@ -1784,6 +1878,7 @@ static std::shared_ptr<TrilinearV05PlanCache> py_create_trilinear_v05_plan_cache
     cache->channels = channels;
     cache->N = N;
     cache->boundary = boundaryMode;
+    cache->storage_dtype = storageDtype;
     cache->coarse_budget_bytes = coarseBudgetBytes;
     cache->device = dev;
     cache->plan = p;
@@ -1840,8 +1935,15 @@ static std::shared_ptr<TrilinearV05PlanCache> py_create_trilinear_v05_plan_cache
     cache->ws.d_tile_meta = upload_i32(h_tmeta);
     cache->ws.d_task_meta = upload_i32(h_task);
 
+    auto swiz_dtype = torch::kFloat32;
+    if (storageDtype == ascend_diffrast::trilinear_v05::kStorageBf16) {
+        swiz_dtype = torch::kBFloat16;
+    } else if (storageDtype == ascend_diffrast::trilinear_v05::kStorageFp16) {
+        swiz_dtype = torch::kFloat16;
+    }
+    auto swiz_opts = torch::TensorOptions().dtype(swiz_dtype).device(dev);
     const int64_t max_ent = std::max<int64_t>(1, static_cast<int64_t>(p.max_fine_entries));
-    cache->ws.swizzled = torch::empty({std::max<int64_t>(1, p.swizzled_elements)}, f32_opts);
+    cache->ws.swizzled = torch::empty({std::max<int64_t>(1, p.swizzled_elements)}, swiz_opts);
     cache->ws.coarse_buf = torch::empty({std::max<int64_t>(1, p.coarse_elements)}, f32_opts);
     cache->ws.p_tiles = torch::empty({N * 2}, i32_opts);
     cache->ws.counts = torch::empty({32, p.tiles_stride}, i32_opts);
@@ -1876,7 +1978,8 @@ static torch::Tensor py_trilinear_v05_forward(
     std::shared_ptr<TrilinearV05PlanCache> cache,
     bool frozenGeometry,
     uint64_t coarseBudgetBytes,
-    uint64_t captureLease) {
+    uint64_t captureLease,
+    int32_t storageDtype = 0) {
     check_npu_fp32(pyramid, "pyramid");
     check_npu_fp32(uv, "uv");
     TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
@@ -1890,11 +1993,12 @@ static torch::Tensor py_trilinear_v05_forward(
 
     if (!cache) {
         cache = py_create_trilinear_v05_plan_cache(
-            H, W, channels, N, pyramid.device(), boundaryMode, coarseBudgetBytes, frozenGeometry);
+            H, W, channels, N, pyramid.device(), boundaryMode, coarseBudgetBytes, frozenGeometry, storageDtype);
     } else {
         TORCH_CHECK(cache->H == H && cache->W == W && cache->channels == channels &&
-                    cache->N == N && cache->boundary == boundaryMode,
-                    "TrilinearV05PlanCache shape/channels/boundary mismatch");
+                    cache->N == N && cache->boundary == boundaryMode &&
+                    cache->storage_dtype == storageDtype,
+                    "TrilinearV05PlanCache shape/channels/boundary/storage_dtype mismatch");
     }
     TORCH_CHECK(pyramid.size(0) == cache->plan.pyramid_elements,
                 "pyramid length must match ", cache->plan.pyramid_elements);
@@ -1919,7 +2023,7 @@ static torch::Tensor py_trilinear_v05_forward(
     }
     const auto& p = cache->plan;
     trilinear_v05_forward_do(
-        stream, blockDim, ptr_u8(pyramid), ptr_u8(cache->ws.swizzled), ptr_u8(cache->ws.coarse_buf),
+        stream, blockDim, ptr_u8(pyramid), ptr_any_u8(cache->ws.swizzled), ptr_u8(cache->ws.coarse_buf),
         ptr_i32_u8(cache->ws.d_dims), ptr_i32_u8(cache->ws.d_planar_offsets), ptr_i32_u8(cache->ws.d_coarse_offsets),
         ptr_i32_u8(cache->ws.d_ntx), ptr_i32_u8(cache->ws.d_fine_tile_base), ptr_i32_u8(cache->ws.d_tile_meta),
         ptr_i32_u8(cache->ws.d_task_meta), ptr_u8(uv), ptr_u8(lod), ptr_u8(tri_f),
@@ -1930,7 +2034,7 @@ static torch::Tensor py_trilinear_v05_forward(
         channels, p.tile_elems, p.levels, p.coarse_start_level, p.coarse_elements,
         p.total_fine_tiles, p.total_fine_tasks, p.tiles_stride,
         static_cast<int32_t>(N), static_cast<int32_t>(p.max_fine_entries),
-        boundaryMode, run_postman ? 1 : 0);
+        boundaryMode, run_postman ? 1 : 0, cache->storage_dtype, p.fwd_vec_len);
 
     cache->mark_valid();
     cache->has_last_stream = true;
@@ -1953,7 +2057,8 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> py
     uint32_t blockDim,
     std::shared_ptr<TrilinearV05PlanCache> cache,
     uint64_t coarseBudgetBytes,
-    uint64_t captureLease) {
+    uint64_t captureLease,
+    bool needGradUv = true) {
     check_npu_fp32(pyramid, "pyramid");
     check_npu_fp32(uv, "uv");
     TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
@@ -1971,12 +2076,16 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> py
     auto tri_f = triId.to(torch::kFloat32);
     const auto& p = cache->plan;
     auto d_levels = torch::zeros({static_cast<int64_t>(p.pyramid_elements)}, pyramid.options());
-    auto d_uv = torch::empty({2, N}, pyramid.options());
-    auto d_lod_buf = torch::empty({N}, pyramid.options());
+    torch::Tensor d_uv;
+    torch::Tensor d_lod_buf;
+    if (needGradUv) {
+        d_uv = torch::empty({2, N}, pyramid.options());
+        d_lod_buf = torch::empty({N}, pyramid.options());
+    }
     void* stream = current_npu_stream(pyramid);
 
     trilinear_v05_backward_do(
-        stream, blockDim, ptr_u8(cache->ws.swizzled), ptr_u8(cache->ws.coarse_buf),
+        stream, blockDim, ptr_any_u8(cache->ws.swizzled), ptr_u8(cache->ws.coarse_buf),
         ptr_i32_u8(cache->ws.d_dims), ptr_i32_u8(cache->ws.d_planar_offsets), ptr_i32_u8(cache->ws.d_coarse_offsets),
         ptr_i32_u8(cache->ws.d_tile_meta), ptr_i32_u8(cache->ws.d_task_meta),
         ptr_u8(uv), ptr_u8(lod), ptr_u8(tri_f),
@@ -1984,16 +2093,21 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> py
         ptr_u8(cache->ws.csr_u), ptr_u8(cache->ws.csr_v), ptr_u8(cache->ws.csr_lod),
         ptr_i32_u8(cache->ws.pixel_to_csr), ptr_u8(cache->ws.slot_fwd_soa), ptr_u8(cache->ws.slot_bwd),
         ptr_u8(gradOut), ptr_u8(cache->ws.split_d_interior), ptr_u8(cache->ws.halo_grad),
-        ptr_u8(cache->ws.partial_coarse_grad), ptr_u8(d_levels), ptr_u8(d_uv), ptr_u8(d_lod_buf),
+        ptr_u8(cache->ws.partial_coarse_grad), ptr_u8(d_levels),
+        needGradUv ? ptr_u8(d_uv) : nullptr,
+        needGradUv ? ptr_u8(d_lod_buf) : nullptr,
         channels, p.tile_elems, p.halo_strip_elems, p.levels, p.coarse_start_level, p.coarse_elements,
         p.total_fine_tiles, p.total_fine_tasks, static_cast<int32_t>(N),
-        static_cast<int32_t>(p.max_fine_entries), boundaryMode);
+        static_cast<int32_t>(p.max_fine_entries), boundaryMode,
+        needGradUv ? 1 : 0, cache->storage_dtype);
 
     torch::Tensor d_lod_ret;
     torch::Tensor d_uv_da_ret;
-    if (withLod) d_lod_ret = d_lod_buf;
-    if (uvDaOpt.has_value()) {
-        d_uv_da_ret = compute_d_uv_da(*uvDaOpt, rx2, ry2, lod, d_lod_buf, H, W, p.levels);
+    if (needGradUv) {
+        if (withLod) d_lod_ret = d_lod_buf;
+        if (uvDaOpt.has_value()) {
+            d_uv_da_ret = compute_d_uv_da(*uvDaOpt, rx2, ry2, lod, d_lod_buf, H, W, p.levels);
+        }
     }
     return std::make_tuple(d_levels, d_uv, d_lod_ret, d_uv_da_ret);
 }
@@ -2006,6 +2120,15 @@ PYBIND11_MODULE(_ascend_diffrast_c, m) {
     m.def("interpolate_bwd", &py_interpolate_bwd, "Ascend C SIMD interpolate backward");
     m.def("antialias_fwd", &py_antialias_fwd, "Ascend C SIMD antialias forward");
     m.def("antialias_bwd", &py_antialias_bwd, "Ascend C SIMD antialias backward");
+    m.def("antialias_sparse_delta_fwd", &py_antialias_sparse_delta_fwd,
+          py::arg("img_soa"), py::arg("rast_soa"), py::arg("tri_params"),
+          py::arg("h"), py::arg("w"), py::arg("block_dim") = 32, py::arg("max_edges_per_core") = 8192,
+          "F3 In-place Delta SparseAA forward (zero full-frame copy)");
+    m.def("antialias_sparse_delta_bwd", &py_antialias_sparse_delta_bwd,
+          py::arg("d_out_soa_inplace"), py::arg("tri_params"),
+          py::arg("active_edges"), py::arg("core_counts"), py::arg("delta_buf"),
+          py::arg("h"), py::arg("w"), py::arg("block_dim") = 32,
+          "F3 In-place Delta SparseAA backward (zero full-frame copy)");
     m.def("texture_fwd", &py_texture_fwd, "Ascend C SIMD bilinear texture forward");
     m.def("texture_bwd", &py_texture_bwd, "Ascend C SIMD bilinear texture backward");
     m.def("mipmap_level", &py_mipmap_level, py::arg("tex"), py::arg("block_dim") = 32,
@@ -2105,6 +2228,7 @@ PYBIND11_MODULE(_ascend_diffrast_c, m) {
           py::arg("boundary_mode") = 0,
           py::arg("coarse_budget_bytes") = ascend_diffrast::trilinear_v05::kDefaultCoarseBudgetBytes,
           py::arg("frozen_geometry") = false,
+          py::arg("storage_dtype") = 0,
           "Allocate static NPU plan cache for v0.5.0 C-channel / multi-pass trilinear sampling");
 
     m.def("trilinear_v05_forward", &py_trilinear_v05_forward,
@@ -2115,6 +2239,7 @@ PYBIND11_MODULE(_ascend_diffrast_c, m) {
           py::arg("plan_cache") = nullptr, py::arg("frozen_geometry") = false,
           py::arg("coarse_budget_bytes") = ascend_diffrast::trilinear_v05::kDefaultCoarseBudgetBytes,
           py::arg("capture_lease") = 0,
+          py::arg("storage_dtype") = 0,
           "v0.5.0 C-channel + multi-pass trilinear forward (NPU only)");
 
     m.def("trilinear_v05_backward", &py_trilinear_v05_backward,
@@ -2125,6 +2250,7 @@ PYBIND11_MODULE(_ascend_diffrast_c, m) {
           py::arg("plan_cache") = nullptr,
           py::arg("coarse_budget_bytes") = ascend_diffrast::trilinear_v05::kDefaultCoarseBudgetBytes,
           py::arg("capture_lease") = 0,
+          py::arg("need_grad_uv") = true,
           "v0.5.0 C-channel + multi-pass atomic-free trilinear backward (NPU only)");
 
     py::class_<RenderWorkspace>(m, "RenderWorkspace")

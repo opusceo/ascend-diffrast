@@ -336,7 +336,7 @@ class BenchSafetyOfflineTests(unittest.TestCase):
                     setattr(self, name, lambda *args, **kwargs: None)
 
         class FakeDR:
-            __version__ = "0.5.0"
+            __version__ = "0.6.0"
             @staticmethod
             def get_trilinear_backend(): return "v03"
             def __init__(self):

@@ -18,6 +18,9 @@ constexpr int32_t V05_TILE_META_STRIDE = 10;
 constexpr int32_t V05_TASK_META_STRIDE = 4;
 constexpr int32_t V05_MAX_TILES_PER_BIN_PASS = 8192;
 constexpr int32_t V05_MAX_TILES_PER_SCATTER_PASS = 1024;
+constexpr int32_t V05_STORAGE_FP32 = 0;
+constexpr int32_t V05_STORAGE_BF16 = 1;
+constexpr int32_t V05_STORAGE_FP16 = 2;
 
 extern "C" void launch_bin_prefix_sum(
     void* stream, uint8_t* counts_gm, uint8_t* write_off_gm, uint8_t* tile_off_gm,
@@ -58,24 +61,32 @@ extern "C" __global__ __aicore__ void pack_swizzled_fine_levels_v05_kernel(
     int32_t tile_elems,
     int32_t levels,
     int32_t total_fine_tiles,
-    int32_t boundary) {
+    int32_t boundary,
+    int32_t storage_dtype) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= V05_CORES || channels < 1 || levels <= 0 || levels > V05_MAX_LEVELS || total_fine_tiles <= 0) {
         return;
     }
 
     AscendC::TPipe pipe;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> row_buf, out_buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> row_buf, out_buf, out16_buf;
     pipe.InitBuffer(row_buf, 64 * sizeof(float));
     pipe.InitBuffer(out_buf, static_cast<uint32_t>(V05_TILE_CHAN_STRIDE) * sizeof(float));
+    pipe.InitBuffer(out16_buf, static_cast<uint32_t>(V05_TILE_CHAN_STRIDE) * sizeof(uint16_t));
 
     AscendC::LocalTensor<float> row_ub = row_buf.Get<float>();
     AscendC::LocalTensor<float> out_ub = out_buf.Get<float>();
+    AscendC::LocalTensor<bfloat16_t> out_bf16_ub = out16_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<half> out_fp16_ub = out16_buf.Get<half>();
 
     AscendC::GlobalTensor<float> pyr_g, swiz_g;
+    AscendC::GlobalTensor<bfloat16_t> swiz_bf16_g;
+    AscendC::GlobalTensor<half> swiz_fp16_g;
     AscendC::GlobalTensor<int32_t> dims_g, poff_g, tmeta_g;
     pyr_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(pyramid_gm));
     swiz_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(swizzled_gm));
+    swiz_bf16_g.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(swizzled_gm));
+    swiz_fp16_g.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(swizzled_gm));
     dims_g.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(level_dims_gm));
     poff_g.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(level_planar_offsets_gm));
     tmeta_g.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tile_meta_gm));
@@ -83,6 +94,7 @@ extern "C" __global__ __aicore__ void pack_swizzled_fine_levels_v05_kernel(
     const int32_t blocks = static_cast<int32_t>(AscendC::GetBlockNum());
     AscendC::DataCopyExtParams cp_row{1, 0, 0, 0, 0};
     AscendC::DataCopyExtParams cp_chan{1, static_cast<uint32_t>(V05_TILE_HALO * V05_TILE_HALO * sizeof(float)), 0, 0, 0};
+    AscendC::DataCopyExtParams cp_chan16{1, static_cast<uint32_t>(V05_TILE_HALO * V05_TILE_HALO * sizeof(uint16_t)), 0, 0, 0};
 
     for (int32_t tid = cid; tid < total_fine_tiles; tid += blocks) {
         const int32_t mbase = tid * V05_TILE_META_STRIDE;
@@ -128,7 +140,17 @@ extern "C" __global__ __aicore__ void pack_swizzled_fine_levels_v05_kernel(
             out_ub.SetValue(th * V05_TILE_HALO + tw, cval);
             AscendC::PipeBarrier<PIPE_ALL>();
 
-            AscendC::DataCopyPad(swiz_g[dst_tile + c * V05_TILE_CHAN_STRIDE], out_ub, cp_chan);
+            if (storage_dtype == V05_STORAGE_BF16) {
+                AscendC::Cast(out_bf16_ub, out_ub, AscendC::RoundMode::CAST_ROUND, V05_TILE_CHAN_STRIDE);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::DataCopyPad(swiz_bf16_g[dst_tile + c * V05_TILE_CHAN_STRIDE], out_bf16_ub, cp_chan16);
+            } else if (storage_dtype == V05_STORAGE_FP16) {
+                AscendC::Cast(out_fp16_ub, out_ub, AscendC::RoundMode::CAST_ROUND, V05_TILE_CHAN_STRIDE);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::DataCopyPad(swiz_fp16_g[dst_tile + c * V05_TILE_CHAN_STRIDE], out_fp16_ub, cp_chan16);
+            } else {
+                AscendC::DataCopyPad(swiz_g[dst_tile + c * V05_TILE_CHAN_STRIDE], out_ub, cp_chan);
+            }
             AscendC::PipeBarrier<PIPE_ALL>();
         }
     }
@@ -489,28 +511,69 @@ extern "C" __global__ __aicore__ void trilinear_v05_fwd_fine_kernel(
     int32_t tile_elems,
     int32_t levels,
     int32_t total_tasks,
-    int32_t max_entries) {
+    int32_t max_entries,
+    int32_t storage_dtype,
+    int32_t vec_len) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= V05_CORES || channels < 1 || total_tasks <= 0) {
         return;
     }
 
+    const int32_t batch_len = (vec_len == 64 || vec_len == 128 || vec_len == 256) ? vec_len : V05_BATCH;
+    const int32_t raw_elems = (storage_dtype == V05_STORAGE_FP32) ? 16 : tile_elems;
+
     AscendC::TPipe pipe;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> tile_buf, u_buf, v_buf, out_buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> tile_buf, raw_buf, u_buf, v_buf, out_buf, tmp_buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> off00_buf, off10_buf, off01_buf, off11_buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> w00_buf, w10_buf, w01_buf, w11_buf;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> g00_buf, g10_buf, g01_buf, g11_buf;
     pipe.InitBuffer(tile_buf, static_cast<uint32_t>(tile_elems) * sizeof(float));
-    pipe.InitBuffer(u_buf, V05_BATCH * sizeof(float));
-    pipe.InitBuffer(v_buf, V05_BATCH * sizeof(float));
-    pipe.InitBuffer(out_buf, V05_BATCH * sizeof(float));
+    pipe.InitBuffer(raw_buf, static_cast<uint32_t>(raw_elems) * sizeof(uint16_t));
+    pipe.InitBuffer(u_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(v_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(out_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(tmp_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(off00_buf, static_cast<uint32_t>(batch_len) * sizeof(uint32_t));
+    pipe.InitBuffer(off10_buf, static_cast<uint32_t>(batch_len) * sizeof(uint32_t));
+    pipe.InitBuffer(off01_buf, static_cast<uint32_t>(batch_len) * sizeof(uint32_t));
+    pipe.InitBuffer(off11_buf, static_cast<uint32_t>(batch_len) * sizeof(uint32_t));
+    pipe.InitBuffer(w00_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(w10_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(w01_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(w11_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(g00_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(g10_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(g01_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
+    pipe.InitBuffer(g11_buf, static_cast<uint32_t>(batch_len) * sizeof(float));
 
     AscendC::LocalTensor<float> tile_ub = tile_buf.Get<float>();
+    AscendC::LocalTensor<bfloat16_t> raw_bf16_ub = raw_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<half> raw_fp16_ub = raw_buf.Get<half>();
     AscendC::LocalTensor<float> u_ub = u_buf.Get<float>();
     AscendC::LocalTensor<float> v_ub = v_buf.Get<float>();
     AscendC::LocalTensor<float> out_ub = out_buf.Get<float>();
+    AscendC::LocalTensor<float> tmp_ub = tmp_buf.Get<float>();
+    AscendC::LocalTensor<uint32_t> off00_ub = off00_buf.Get<uint32_t>();
+    AscendC::LocalTensor<uint32_t> off10_ub = off10_buf.Get<uint32_t>();
+    AscendC::LocalTensor<uint32_t> off01_ub = off01_buf.Get<uint32_t>();
+    AscendC::LocalTensor<uint32_t> off11_ub = off11_buf.Get<uint32_t>();
+    AscendC::LocalTensor<float> w00_ub = w00_buf.Get<float>();
+    AscendC::LocalTensor<float> w10_ub = w10_buf.Get<float>();
+    AscendC::LocalTensor<float> w01_ub = w01_buf.Get<float>();
+    AscendC::LocalTensor<float> w11_ub = w11_buf.Get<float>();
+    AscendC::LocalTensor<float> g00_ub = g00_buf.Get<float>();
+    AscendC::LocalTensor<float> g10_ub = g10_buf.Get<float>();
+    AscendC::LocalTensor<float> g01_ub = g01_buf.Get<float>();
+    AscendC::LocalTensor<float> g11_ub = g11_buf.Get<float>();
 
     AscendC::GlobalTensor<float> swiz_g, csr_u_g, csr_v_g, slot_g;
+    AscendC::GlobalTensor<bfloat16_t> swiz_bf16_g;
+    AscendC::GlobalTensor<half> swiz_fp16_g;
     AscendC::GlobalTensor<int32_t> dims_g, fbase_g, tmeta_g, task_g;
     AscendC::GlobalTensor<uint32_t> toff_g;
     swiz_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(swizzled_gm));
+    swiz_bf16_g.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(swizzled_gm));
+    swiz_fp16_g.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(swizzled_gm));
     csr_u_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(csr_u_gm));
     csr_v_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(csr_v_gm));
     slot_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(slot_fwd_soa_gm));
@@ -522,6 +585,7 @@ extern "C" __global__ __aicore__ void trilinear_v05_fwd_fine_kernel(
 
     const int32_t blocks = static_cast<int32_t>(AscendC::GetBlockNum());
     AscendC::DataCopyExtParams cp_tile{1, static_cast<uint32_t>(tile_elems * static_cast<int32_t>(sizeof(float))), 0, 0, 0};
+    AscendC::DataCopyExtParams cp_tile16{1, static_cast<uint32_t>(tile_elems * static_cast<int32_t>(sizeof(uint16_t))), 0, 0, 0};
     AscendC::DataCopyExtParams cp_b{1, 0, 0, 0, 0};
 
     for (int32_t tk = cid; tk < total_tasks; tk += blocks) {
@@ -547,39 +611,79 @@ extern "C" __global__ __aicore__ void trilinear_v05_fwd_fine_kernel(
         const int32_t x_base = tx * V05_TILE_INTERIOR;
         const int32_t y_base = ty * V05_TILE_INTERIOR;
 
-        AscendC::DataCopyPad(tile_ub, swiz_g[tid * tile_elems], cp_tile,
-                             AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if (storage_dtype == V05_STORAGE_BF16) {
+            AscendC::DataCopyPad(raw_bf16_ub, swiz_bf16_g[tid * tile_elems], cp_tile16,
+                                 AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, static_cast<bfloat16_t>(0)});
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::Cast(tile_ub, raw_bf16_ub, AscendC::RoundMode::CAST_NONE, tile_elems);
+            AscendC::PipeBarrier<PIPE_V>();
+        } else if (storage_dtype == V05_STORAGE_FP16) {
+            AscendC::DataCopyPad(raw_fp16_ub, swiz_fp16_g[tid * tile_elems], cp_tile16,
+                                 AscendC::DataCopyPadExtParams<half>{false, 0, 0, static_cast<half>(0)});
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::Cast(tile_ub, raw_fp16_ub, AscendC::RoundMode::CAST_NONE, tile_elems);
+            AscendC::PipeBarrier<PIPE_V>();
+        } else {
+            AscendC::DataCopyPad(tile_ub, swiz_g[tid * tile_elems], cp_tile,
+                                 AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
 
-        for (int32_t b0 = s_beg; b0 < s_end; b0 += V05_BATCH) {
-            const int32_t cnt = (b0 + V05_BATCH <= s_end) ? V05_BATCH : (s_end - b0);
+        for (int32_t b0 = s_beg; b0 < s_end; b0 += batch_len) {
+            const int32_t cnt = (b0 + batch_len <= s_end) ? batch_len : (s_end - b0);
+            const int32_t cnt_align = ((cnt + 63) / 64) * 64;
             cp_b.blockLen = static_cast<uint32_t>(cnt * static_cast<int32_t>(sizeof(float)));
             AscendC::DataCopyPad(u_ub, csr_u_g[b0], cp_b, AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
             AscendC::DataCopyPad(v_ub, csr_v_g[b0], cp_b, AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
             AscendC::PipeBarrier<PIPE_ALL>();
 
+            for (int32_t k = 0; k < cnt; ++k) {
+                const float sx = u_ub.GetValue(k) * static_cast<float>(lw) - 0.5f;
+                const float sy = v_ub.GetValue(k) * static_cast<float>(lh) - 0.5f;
+                const int32_t ix = v05_floor_f32(sx);
+                const int32_t iy = v05_floor_f32(sy);
+                const float fx = sx - static_cast<float>(ix);
+                const float fy = sy - static_cast<float>(iy);
+                int32_t lx = ix - x_base;
+                int32_t ly = iy - y_base;
+                if (lx < 0) lx = 0; else if (lx >= V05_TILE_INTERIOR) lx = V05_TILE_INTERIOR - 1;
+                if (ly < 0) ly = 0; else if (ly >= V05_TILE_INTERIOR) ly = V05_TILE_INTERIOR - 1;
+                const int32_t i00 = ly * V05_TILE_HALO + lx;
+                off00_ub.SetValue(k, static_cast<uint32_t>(i00 * 4));
+                off10_ub.SetValue(k, static_cast<uint32_t>((i00 + 1) * 4));
+                off01_ub.SetValue(k, static_cast<uint32_t>((i00 + V05_TILE_HALO) * 4));
+                off11_ub.SetValue(k, static_cast<uint32_t>((i00 + V05_TILE_HALO + 1) * 4));
+                w00_ub.SetValue(k, (1.0f - fx) * (1.0f - fy));
+                w10_ub.SetValue(k, fx * (1.0f - fy));
+                w01_ub.SetValue(k, (1.0f - fx) * fy);
+                w11_ub.SetValue(k, fx * fy);
+            }
+            for (int32_t k = cnt; k < cnt_align; ++k) {
+                off00_ub.SetValue(k, 0u);
+                off10_ub.SetValue(k, 0u);
+                off01_ub.SetValue(k, 0u);
+                off11_ub.SetValue(k, 0u);
+                w00_ub.SetValue(k, 0.0f);
+                w10_ub.SetValue(k, 0.0f);
+                w01_ub.SetValue(k, 0.0f);
+                w11_ub.SetValue(k, 0.0f);
+            }
+            AscendC::PipeBarrier<PIPE_ALL>();
+
             for (int32_t c = 0; c < channels; ++c) {
                 const int32_t c_off = c * V05_TILE_CHAN_STRIDE;
-                for (int32_t k = 0; k < cnt; ++k) {
-                    const float sx = u_ub.GetValue(k) * static_cast<float>(lw) - 0.5f;
-                    const float sy = v_ub.GetValue(k) * static_cast<float>(lh) - 0.5f;
-                    const int32_t ix = v05_floor_f32(sx);
-                    const int32_t iy = v05_floor_f32(sy);
-                    const float fx = sx - static_cast<float>(ix);
-                    const float fy = sy - static_cast<float>(iy);
-                    int32_t lx = ix - x_base;
-                    int32_t ly = iy - y_base;
-                    if (lx < 0) lx = 0; else if (lx >= V05_TILE_INTERIOR) lx = V05_TILE_INTERIOR - 1;
-                    if (ly < 0) ly = 0; else if (ly >= V05_TILE_INTERIOR) ly = V05_TILE_INTERIOR - 1;
-                    const int32_t i00 = c_off + ly * V05_TILE_HALO + lx;
-                    const float v00 = tile_ub.GetValue(i00);
-                    const float v10 = tile_ub.GetValue(i00 + 1);
-                    const float v01 = tile_ub.GetValue(i00 + V05_TILE_HALO);
-                    const float v11 = tile_ub.GetValue(i00 + V05_TILE_HALO + 1);
-                    const float r0 = v00 + fx * (v10 - v00);
-                    const float r1 = v01 + fx * (v11 - v01);
-                    out_ub.SetValue(k, r0 + fy * (r1 - r0));
-                }
+                AscendC::Gather(g00_ub, tile_ub[c_off], off00_ub, 0u, static_cast<uint32_t>(cnt_align));
+                AscendC::Gather(g10_ub, tile_ub[c_off], off10_ub, 0u, static_cast<uint32_t>(cnt_align));
+                AscendC::Gather(g01_ub, tile_ub[c_off], off01_ub, 0u, static_cast<uint32_t>(cnt_align));
+                AscendC::Gather(g11_ub, tile_ub[c_off], off11_ub, 0u, static_cast<uint32_t>(cnt_align));
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mul(out_ub, g00_ub, w00_ub, cnt_align);
+                AscendC::Mul(tmp_ub, g10_ub, w10_ub, cnt_align);
+                AscendC::Add(out_ub, out_ub, tmp_ub, cnt_align);
+                AscendC::Mul(tmp_ub, g01_ub, w01_ub, cnt_align);
+                AscendC::Add(out_ub, out_ub, tmp_ub, cnt_align);
+                AscendC::Mul(tmp_ub, g11_ub, w11_ub, cnt_align);
+                AscendC::Add(out_ub, out_ub, tmp_ub, cnt_align);
                 AscendC::PipeBarrier<PIPE_ALL>();
                 AscendC::DataCopyPad(slot_g[static_cast<int64_t>(c) * max_entries + b0], out_ub, cp_b);
                 AscendC::PipeBarrier<PIPE_ALL>();
@@ -677,40 +781,57 @@ extern "C" __global__ __aicore__ void trilinear_v05_fwd_coarse_combine_kernel(
         AscendC::DataCopyPad(p2c_ub, p2c_g[p0 * 2], cp_p, AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
         AscendC::PipeBarrier<PIPE_ALL>();
 
-        bool any_active = false;
-        for (int32_t k = 0; k < cnt; ++k) {
-            if (tid_ub.GetValue(k) > 0.5f) {
-                any_active = true;
-                float lf = lod_ub.GetValue(k);
-                if (lf < 0.0f) lf = 0.0f;
-                if (lf > max_lod) lf = max_lod;
-                const int32_t l0 = v05_floor_f32(lf);
-                const int32_t l1 = (l0 + 1 < levels) ? (l0 + 1) : l0;
-                const float t = lf - static_cast<float>(l0);
-                l0_ub.SetValue(k, l0);
-                l1_ub.SetValue(k, l1);
-                t_ub.SetValue(k, t);
-            } else {
-                l0_ub.SetValue(k, -1);
+        const bool use_lod_cache = (channels > 4);
+        if (use_lod_cache) {
+            bool any_active = false;
+            for (int32_t k = 0; k < cnt; ++k) {
+                if (tid_ub.GetValue(k) > 0.5f) {
+                    any_active = true;
+                    float lf = lod_ub.GetValue(k);
+                    if (lf < 0.0f) lf = 0.0f;
+                    if (lf > max_lod) lf = max_lod;
+                    const int32_t l0 = v05_floor_f32(lf);
+                    const int32_t l1 = (l0 + 1 < levels) ? (l0 + 1) : l0;
+                    const float t = lf - static_cast<float>(l0);
+                    l0_ub.SetValue(k, l0);
+                    l1_ub.SetValue(k, l1);
+                    t_ub.SetValue(k, t);
+                } else {
+                    l0_ub.SetValue(k, -1);
+                }
             }
-        }
-        if (!any_active) {
-            AscendC::Duplicate(out_ub, 0.0f, V05_BATCH);
-            AscendC::PipeBarrier<PIPE_ALL>();
-            for (int32_t c = 0; c < channels; ++c) {
-                AscendC::DataCopyPad(out_g[static_cast<int64_t>(c) * n + p0], out_ub, cp_f);
+            if (!any_active) {
+                AscendC::Duplicate(out_ub, 0.0f, V05_BATCH);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                for (int32_t c = 0; c < channels; ++c) {
+                    AscendC::DataCopyPad(out_g[static_cast<int64_t>(c) * n + p0], out_ub, cp_f);
+                }
+                AscendC::PipeBarrier<PIPE_ALL>();
+                continue;
             }
-            AscendC::PipeBarrier<PIPE_ALL>();
-            continue;
         }
 
         for (int32_t c = 0; c < channels; ++c) {
             for (int32_t k = 0; k < cnt; ++k) {
                 float val = 0.0f;
-                const int32_t l0 = l0_ub.GetValue(k);
+                int32_t l0 = -1;
+                int32_t l1 = 0;
+                float t = 0.0f;
+                if (use_lod_cache) {
+                    l0 = l0_ub.GetValue(k);
+                    if (l0 >= 0) {
+                        l1 = l1_ub.GetValue(k);
+                        t = t_ub.GetValue(k);
+                    }
+                } else if (tid_ub.GetValue(k) > 0.5f) {
+                    float lf = lod_ub.GetValue(k);
+                    if (lf < 0.0f) lf = 0.0f;
+                    if (lf > max_lod) lf = max_lod;
+                    l0 = v05_floor_f32(lf);
+                    l1 = (l0 + 1 < levels) ? (l0 + 1) : l0;
+                    t = lf - static_cast<float>(l0);
+                }
                 if (l0 >= 0) {
-                    const int32_t l1 = l1_ub.GetValue(k);
-                    const float t = t_ub.GetValue(k);
                     const float u = u_ub.GetValue(k);
                     const float v = v_ub.GetValue(k);
 
@@ -802,11 +923,13 @@ extern "C" void trilinear_v05_forward_do(
     int32_t n,
     int32_t max_entries,
     int32_t boundary,
-    int32_t run_postman) {
+    int32_t run_postman,
+    int32_t storage_dtype,
+    int32_t fwd_vec_len) {
     if (total_fine_tiles > 0) {
         pack_swizzled_fine_levels_v05_kernel<<<blockDim, nullptr, stream>>>(
             pyramid_gm, level_dims_gm, level_planar_offsets_gm, tile_meta_gm, swizzled_gm,
-            channels, tile_elems, levels, total_fine_tiles, boundary);
+            channels, tile_elems, levels, total_fine_tiles, boundary, storage_dtype);
     }
     if (coarse_start_level < levels && coarse_elements > 0) {
         pack_coarse_levels_v05_kernel<<<1, nullptr, stream>>>(
@@ -846,7 +969,7 @@ extern "C" void trilinear_v05_forward_do(
             swizzled_gm, level_dims_gm, level_planar_offsets_gm, level_fine_tile_base_gm,
             tile_meta_gm, task_meta_gm, tile_off_gm, bin_entries_gm,
             csr_u_gm, csr_v_gm, csr_lod_gm, slot_fwd_soa_gm,
-            channels, tile_elems, levels, total_tasks, max_entries);
+            channels, tile_elems, levels, total_tasks, max_entries, storage_dtype, fwd_vec_len);
     }
     trilinear_v05_fwd_coarse_combine_kernel<<<blockDim, nullptr, stream>>>(
         coarse_buf_gm, level_dims_gm, level_coarse_offsets_gm, uv_gm, lod_gm, tri_id_gm,

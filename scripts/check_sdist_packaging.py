@@ -7,7 +7,7 @@ that setuptools 65.5-era metadata loading accepts ``pyproject.toml``.
 
 Usage:
   python scripts/check_sdist_packaging.py
-  python scripts/check_sdist_packaging.py --sdist dist/ascend_diffrast-0.5.0.tar.gz
+  python scripts/check_sdist_packaging.py --sdist dist/ascend_diffrast-0.6.0.tar.gz
 """
 
 from __future__ import annotations

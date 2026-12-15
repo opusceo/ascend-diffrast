@@ -59,33 +59,44 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
     int32_t levels,
     int32_t total_tasks,
     int32_t n,
-    int32_t max_entries) {
+    int32_t max_entries,
+    int32_t need_grad_uv,
+    int32_t storage_dtype) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= V05_BWD_CORES || channels < 1 || total_tasks <= 0) {
         return;
     }
 
+    const bool calc_uv = (need_grad_uv != 0);
+    const uint32_t tex_buf_elems = calc_uv ? static_cast<uint32_t>(tile_elems) : 8u;
+    const uint32_t uv_buf_elems = calc_uv ? static_cast<uint32_t>(V05_BWD_BATCH) : 8u;
+
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> tex_buf, dtex_buf, halo_buf, ent_buf, u_buf, v_buf, lod_buf, du_buf, dv_buf;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> px_buf, lx_buf, ly_buf, fx_buf, fy_buf, lw_buf;
-    pipe.InitBuffer(tex_buf, static_cast<uint32_t>(tile_elems) * sizeof(float));
+    AscendC::TBuf<AscendC::TPosition::VECCALC> px_buf, i00_buf, fx_buf, fy_buf, lw_buf, w00_buf, w10_buf, w01_buf, w11_buf;
+    pipe.InitBuffer(tex_buf, tex_buf_elems * sizeof(float));
     pipe.InitBuffer(dtex_buf, static_cast<uint32_t>(tile_elems) * sizeof(float));
     pipe.InitBuffer(halo_buf, static_cast<uint32_t>(halo_strip_elems) * sizeof(float));
     pipe.InitBuffer(ent_buf, V05_BWD_BATCH * sizeof(uint32_t));
     pipe.InitBuffer(u_buf, V05_BWD_BATCH * sizeof(float));
     pipe.InitBuffer(v_buf, V05_BWD_BATCH * sizeof(float));
     pipe.InitBuffer(lod_buf, V05_BWD_BATCH * sizeof(float));
-    pipe.InitBuffer(du_buf, V05_BWD_BATCH * sizeof(float));
-    pipe.InitBuffer(dv_buf, V05_BWD_BATCH * sizeof(float));
+    pipe.InitBuffer(du_buf, uv_buf_elems * sizeof(float));
+    pipe.InitBuffer(dv_buf, uv_buf_elems * sizeof(float));
     pipe.InitBuffer(px_buf, V05_BWD_BATCH * sizeof(int32_t));
-    pipe.InitBuffer(lx_buf, V05_BWD_BATCH * sizeof(int32_t));
-    pipe.InitBuffer(ly_buf, V05_BWD_BATCH * sizeof(int32_t));
-    pipe.InitBuffer(fx_buf, V05_BWD_BATCH * sizeof(float));
-    pipe.InitBuffer(fy_buf, V05_BWD_BATCH * sizeof(float));
+    pipe.InitBuffer(i00_buf, V05_BWD_BATCH * sizeof(int32_t));
+    pipe.InitBuffer(fx_buf, uv_buf_elems * sizeof(float));
+    pipe.InitBuffer(fy_buf, uv_buf_elems * sizeof(float));
     pipe.InitBuffer(lw_buf, V05_BWD_BATCH * sizeof(float));
+    pipe.InitBuffer(w00_buf, V05_BWD_BATCH * sizeof(float));
+    pipe.InitBuffer(w10_buf, V05_BWD_BATCH * sizeof(float));
+    pipe.InitBuffer(w01_buf, V05_BWD_BATCH * sizeof(float));
+    pipe.InitBuffer(w11_buf, V05_BWD_BATCH * sizeof(float));
 
     AscendC::LocalTensor<float> tex_ub = tex_buf.Get<float>();
     AscendC::LocalTensor<float> dtex_ub = dtex_buf.Get<float>();
+    AscendC::LocalTensor<bfloat16_t> dtex_bf16_ub = dtex_buf.Get<bfloat16_t>();
+    AscendC::LocalTensor<half> dtex_fp16_ub = dtex_buf.Get<half>();
     AscendC::LocalTensor<float> halo_ub = halo_buf.Get<float>();
     AscendC::LocalTensor<uint32_t> ent_ub = ent_buf.Get<uint32_t>();
     AscendC::LocalTensor<float> u_ub = u_buf.Get<float>();
@@ -94,16 +105,23 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
     AscendC::LocalTensor<float> du_ub = du_buf.Get<float>();
     AscendC::LocalTensor<float> dv_ub = dv_buf.Get<float>();
     AscendC::LocalTensor<int32_t> px_ub = px_buf.Get<int32_t>();
-    AscendC::LocalTensor<int32_t> lx_ub = lx_buf.Get<int32_t>();
-    AscendC::LocalTensor<int32_t> ly_ub = ly_buf.Get<int32_t>();
+    AscendC::LocalTensor<int32_t> i00_ub = i00_buf.Get<int32_t>();
     AscendC::LocalTensor<float> fx_ub = fx_buf.Get<float>();
     AscendC::LocalTensor<float> fy_ub = fy_buf.Get<float>();
     AscendC::LocalTensor<float> lw_ub = lw_buf.Get<float>();
+    AscendC::LocalTensor<float> w00_ub = w00_buf.Get<float>();
+    AscendC::LocalTensor<float> w10_ub = w10_buf.Get<float>();
+    AscendC::LocalTensor<float> w01_ub = w01_buf.Get<float>();
+    AscendC::LocalTensor<float> w11_ub = w11_buf.Get<float>();
 
     AscendC::GlobalTensor<float> swiz_g, csr_u_g, csr_v_g, csr_lod_g, gout_g, d_int_g, halo_g, sbwd_g;
+    AscendC::GlobalTensor<bfloat16_t> swiz_bf16_g;
+    AscendC::GlobalTensor<half> swiz_fp16_g;
     AscendC::GlobalTensor<int32_t> dims_g, tmeta_g, task_g;
     AscendC::GlobalTensor<uint32_t> toff_g, ent_g;
     swiz_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(swizzled_gm));
+    swiz_bf16_g.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(swizzled_gm));
+    swiz_fp16_g.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(swizzled_gm));
     csr_u_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(csr_u_gm));
     csr_v_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(csr_v_gm));
     csr_lod_g.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(csr_lod_gm));
@@ -120,6 +138,7 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
     const int32_t blocks = static_cast<int32_t>(AscendC::GetBlockNum());
     const float max_lod = static_cast<float>(levels - 1);
     AscendC::DataCopyExtParams cp_tile{1, static_cast<uint32_t>(tile_elems * static_cast<int32_t>(sizeof(float))), 0, 0, 0};
+    AscendC::DataCopyExtParams cp_tile16{1, static_cast<uint32_t>(tile_elems * static_cast<int32_t>(sizeof(uint16_t))), 0, 0, 0};
     AscendC::DataCopyExtParams cp_halo{1, static_cast<uint32_t>(halo_strip_elems * static_cast<int32_t>(sizeof(float))), 0, 0, 0};
     AscendC::DataCopyExtParams cp_b{1, 0, 0, 0, 0};
 
@@ -153,9 +172,29 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
                 const int32_t x_base = tx * V05_BWD_TILE_INTERIOR;
                 const int32_t y_base = ty * V05_BWD_TILE_INTERIOR;
 
-                AscendC::DataCopyPad(tex_ub, swiz_g[tid * tile_elems], cp_tile,
-                                     AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
-                AscendC::PipeBarrier<PIPE_ALL>();
+                if (calc_uv) {
+                    if (storage_dtype == 1) {
+                        AscendC::DataCopyPad(dtex_bf16_ub, swiz_bf16_g[tid * tile_elems], cp_tile16,
+                                             AscendC::DataCopyPadExtParams<bfloat16_t>{false, 0, 0, static_cast<bfloat16_t>(0)});
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::Cast(tex_ub, dtex_bf16_ub, AscendC::RoundMode::CAST_NONE, tile_elems);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Duplicate(dtex_ub, 0.0f, tile_elems);
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                    } else if (storage_dtype == 2) {
+                        AscendC::DataCopyPad(dtex_fp16_ub, swiz_fp16_g[tid * tile_elems], cp_tile16,
+                                             AscendC::DataCopyPadExtParams<half>{false, 0, 0, static_cast<half>(0)});
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::Cast(tex_ub, dtex_fp16_ub, AscendC::RoundMode::CAST_NONE, tile_elems);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        AscendC::Duplicate(dtex_ub, 0.0f, tile_elems);
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                    } else {
+                        AscendC::DataCopyPad(tex_ub, swiz_g[tid * tile_elems], cp_tile,
+                                             AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                    }
+                }
 
                 for (int32_t b0 = s_beg; b0 < s_end; b0 += V05_BWD_BATCH) {
                     const int32_t cnt = (b0 + V05_BWD_BATCH <= s_end) ? V05_BWD_BATCH : (s_end - b0);
@@ -183,20 +222,27 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
                         const float sy = v_ub.GetValue(k) * static_cast<float>(lh) - 0.5f;
                         const int32_t ix = v05_bwd_floor_f32(sx);
                         const int32_t iy = v05_bwd_floor_f32(sy);
-                        fx_ub.SetValue(k, sx - static_cast<float>(ix));
-                        fy_ub.SetValue(k, sy - static_cast<float>(iy));
+                        const float fx = sx - static_cast<float>(ix);
+                        const float fy = sy - static_cast<float>(iy);
                         int32_t lx = ix - x_base;
                         int32_t ly = iy - y_base;
                         if (lx < 0) lx = 0; else if (lx >= V05_BWD_TILE_INTERIOR) lx = V05_BWD_TILE_INTERIOR - 1;
                         if (ly < 0) ly = 0; else if (ly >= V05_BWD_TILE_INTERIOR) ly = V05_BWD_TILE_INTERIOR - 1;
-                        lx_ub.SetValue(k, lx);
-                        ly_ub.SetValue(k, ly);
-                        du_ub.SetValue(k, 0.0f);
-                        dv_ub.SetValue(k, 0.0f);
+                        i00_ub.SetValue(k, ly * V05_BWD_TILE_HALO + lx);
+                        w00_ub.SetValue(k, (1.0f - fx) * (1.0f - fy));
+                        w10_ub.SetValue(k, fx * (1.0f - fy));
+                        w01_ub.SetValue(k, (1.0f - fx) * fy);
+                        w11_ub.SetValue(k, fx * fy);
+                        if (calc_uv) {
+                            fx_ub.SetValue(k, fx);
+                            fy_ub.SetValue(k, fy);
+                            du_ub.SetValue(k, 0.0f);
+                            dv_ub.SetValue(k, 0.0f);
+                        }
                     }
                     AscendC::PipeBarrier<PIPE_ALL>();
 
-                    // Channel-outer loop improves UB/L2 locality for both tex_ub/dtex_ub and gout_g
+                    // Channel-outer loop with precomputed (i00, w00..w11) and safe sequential UB scatter
                     for (int32_t c = 0; c < channels; ++c) {
                         const int32_t c_off = c * V05_BWD_TILE_CHAN_STRIDE;
                         const int64_t g_chan_base = static_cast<int64_t>(c) * n;
@@ -204,38 +250,37 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
                             const int32_t px = px_ub.GetValue(k);
                             const float g_out = gout_g.GetValue(g_chan_base + px);
                             const float g_lv = g_out * lw_ub.GetValue(k);
-                            const float fx = fx_ub.GetValue(k);
-                            const float fy = fy_ub.GetValue(k);
-                            const int32_t i00 = c_off + ly_ub.GetValue(k) * V05_BWD_TILE_HALO + lx_ub.GetValue(k);
+                            const int32_t i00 = c_off + i00_ub.GetValue(k);
                             const int32_t i10 = i00 + 1;
                             const int32_t i01 = i00 + V05_BWD_TILE_HALO;
                             const int32_t i11 = i01 + 1;
 
-                            const float v00 = tex_ub.GetValue(i00);
-                            const float v10 = tex_ub.GetValue(i10);
-                            const float v01 = tex_ub.GetValue(i01);
-                            const float v11 = tex_ub.GetValue(i11);
-                            const float r0 = v00 + fx * (v10 - v00);
-                            const float r1 = v01 + fx * (v11 - v01);
+                            if (calc_uv) {
+                                const float fx = fx_ub.GetValue(k);
+                                const float fy = fy_ub.GetValue(k);
+                                const float v00 = tex_ub.GetValue(i00);
+                                const float v10 = tex_ub.GetValue(i10);
+                                const float v01 = tex_ub.GetValue(i01);
+                                const float v11 = tex_ub.GetValue(i11);
+                                const float r0 = v00 + fx * (v10 - v00);
+                                const float r1 = v01 + fx * (v11 - v01);
+                                du_ub.SetValue(k, du_ub.GetValue(k) +
+                                    g_lv * ((v10 - v00) * (1.0f - fy) + (v11 - v01) * fy) * static_cast<float>(lw));
+                                dv_ub.SetValue(k, dv_ub.GetValue(k) +
+                                    g_lv * (r1 - r0) * static_cast<float>(lh));
+                            }
 
-                            du_ub.SetValue(k, du_ub.GetValue(k) +
-                                g_lv * ((v10 - v00) * (1.0f - fy) + (v11 - v01) * fy) * static_cast<float>(lw));
-                            dv_ub.SetValue(k, dv_ub.GetValue(k) +
-                                g_lv * (r1 - r0) * static_cast<float>(lh));
-
-                            const float w00 = (1.0f - fx) * (1.0f - fy);
-                            const float w10 = fx * (1.0f - fy);
-                            const float w01 = (1.0f - fx) * fy;
-                            const float w11 = fx * fy;
-                            dtex_ub.SetValue(i00, dtex_ub.GetValue(i00) + g_lv * w00);
-                            dtex_ub.SetValue(i10, dtex_ub.GetValue(i10) + g_lv * w10);
-                            dtex_ub.SetValue(i01, dtex_ub.GetValue(i01) + g_lv * w01);
-                            dtex_ub.SetValue(i11, dtex_ub.GetValue(i11) + g_lv * w11);
+                            dtex_ub.SetValue(i00, dtex_ub.GetValue(i00) + g_lv * w00_ub.GetValue(k));
+                            dtex_ub.SetValue(i10, dtex_ub.GetValue(i10) + g_lv * w10_ub.GetValue(k));
+                            dtex_ub.SetValue(i01, dtex_ub.GetValue(i01) + g_lv * w01_ub.GetValue(k));
+                            dtex_ub.SetValue(i11, dtex_ub.GetValue(i11) + g_lv * w11_ub.GetValue(k));
                         }
                     }
-                    AscendC::PipeBarrier<PIPE_ALL>();
-                    AscendC::DataCopyPad(sbwd_g[b0], du_ub, cp_b);
-                    AscendC::DataCopyPad(sbwd_g[static_cast<int64_t>(max_entries) + b0], dv_ub, cp_b);
+                    if (calc_uv) {
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::DataCopyPad(sbwd_g[b0], du_ub, cp_b);
+                        AscendC::DataCopyPad(sbwd_g[static_cast<int64_t>(max_entries) + b0], dv_ub, cp_b);
+                    }
                     AscendC::PipeBarrier<PIPE_ALL>();
                 }
 
@@ -413,9 +458,14 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
     int32_t coarse_elements,
     int32_t n,
     int32_t max_entries,
-    int32_t boundary) {
+    int32_t boundary,
+    int32_t need_grad_uv) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= V05_BWD_CORES || channels < 1 || n <= 0) {
+        return;
+    }
+    const bool calc_uv = (need_grad_uv != 0);
+    if (!calc_uv && (coarse_elements <= 0 || coarse_start_level >= levels)) {
         return;
     }
 
@@ -426,16 +476,18 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> c_buf, dc_buf, u_buf, v_buf, lod_buf, tid_buf, p2c_buf, du_buf, dv_buf, dl_buf, gout_buf;
     const int32_t safe_c = (coarse_elements > 0) ? coarse_elements : 8;
-    pipe.InitBuffer(c_buf, static_cast<uint32_t>(safe_c) * sizeof(float));
+    const int32_t safe_c_tex = (calc_uv && coarse_elements > 0) ? coarse_elements : 8;
+    const int32_t safe_uv_b = calc_uv ? V05_BWD_BATCH : 8;
+    pipe.InitBuffer(c_buf, static_cast<uint32_t>(safe_c_tex) * sizeof(float));
     pipe.InitBuffer(dc_buf, static_cast<uint32_t>(safe_c) * sizeof(float));
     pipe.InitBuffer(u_buf, V05_BWD_BATCH * sizeof(float));
     pipe.InitBuffer(v_buf, V05_BWD_BATCH * sizeof(float));
     pipe.InitBuffer(lod_buf, V05_BWD_BATCH * sizeof(float));
     pipe.InitBuffer(tid_buf, V05_BWD_BATCH * sizeof(float));
-    pipe.InitBuffer(p2c_buf, V05_BWD_BATCH * 2 * sizeof(int32_t));
-    pipe.InitBuffer(du_buf, V05_BWD_BATCH * sizeof(float));
-    pipe.InitBuffer(dv_buf, V05_BWD_BATCH * sizeof(float));
-    pipe.InitBuffer(dl_buf, V05_BWD_BATCH * sizeof(float));
+    pipe.InitBuffer(p2c_buf, static_cast<uint32_t>(safe_uv_b) * 2u * sizeof(int32_t));
+    pipe.InitBuffer(du_buf, static_cast<uint32_t>(safe_uv_b) * sizeof(float));
+    pipe.InitBuffer(dv_buf, static_cast<uint32_t>(safe_uv_b) * sizeof(float));
+    pipe.InitBuffer(dl_buf, static_cast<uint32_t>(safe_uv_b) * sizeof(float));
     pipe.InitBuffer(gout_buf, V05_BWD_BATCH * sizeof(float));
 
     AscendC::LocalTensor<float> c_ub = c_buf.Get<float>();
@@ -467,8 +519,10 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
     p2c_g.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(pixel_to_csr_gm));
 
     if (coarse_elements > 0) {
-        AscendC::DataCopyExtParams cp_c{1, static_cast<uint32_t>(coarse_elements * static_cast<int32_t>(sizeof(float))), 0, 0, 0};
-        AscendC::DataCopyPad(c_ub, coarse_g, cp_c, AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
+        if (calc_uv) {
+            AscendC::DataCopyExtParams cp_c{1, static_cast<uint32_t>(coarse_elements * static_cast<int32_t>(sizeof(float))), 0, 0, 0};
+            AscendC::DataCopyPad(c_ub, coarse_g, cp_c, AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
+        }
         AscendC::Duplicate(dc_ub, 0.0f, coarse_elements);
         AscendC::PipeBarrier<PIPE_ALL>();
     }
@@ -483,7 +537,9 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
         cp_p.blockLen = static_cast<uint32_t>(cnt * 2 * static_cast<int32_t>(sizeof(int32_t)));
         AscendC::DataCopyPad(tid_ub, tid_g[p0], cp_f, AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
         AscendC::DataCopyPad(lod_ub, lod_g[p0], cp_f, AscendC::DataCopyPadExtParams<float>{false, 0, 0, 0.0f});
-        AscendC::DataCopyPad(p2c_ub, p2c_g[p0 * 2], cp_p, AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        if (calc_uv) {
+            AscendC::DataCopyPad(p2c_ub, p2c_g[p0 * 2], cp_p, AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+        }
         AscendC::PipeBarrier<PIPE_ALL>();
 
         bool any_covered = false;
@@ -500,28 +556,32 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
                 if (lf > max_lod) lf = max_lod;
                 const int32_t l0 = v05_bwd_floor_f32(lf);
                 const int32_t l1 = (l0 + 1 < levels) ? (l0 + 1) : l0;
-                if (raw_lf >= 0.0f && raw_lf < max_lod) any_active_lod = true;
+                if (calc_uv && raw_lf >= 0.0f && raw_lf < max_lod) any_active_lod = true;
                 if (l0 >= coarse_start_level || (l1 != l0 && l1 >= coarse_start_level)) {
                     any_coarse = true;
                 }
-                if (l0 < coarse_start_level) {
-                    const int32_t c0 = p2c_ub.GetValue(k * 2 + 0);
-                    if (c0 >= 0) {
-                        du_t += sbwd_g.GetValue(c0);
-                        dv_t += sbwd_g.GetValue(static_cast<int64_t>(max_entries) + c0);
+                if (calc_uv) {
+                    if (l0 < coarse_start_level) {
+                        const int32_t c0 = p2c_ub.GetValue(k * 2 + 0);
+                        if (c0 >= 0) {
+                            du_t += sbwd_g.GetValue(c0);
+                            dv_t += sbwd_g.GetValue(static_cast<int64_t>(max_entries) + c0);
+                        }
                     }
-                }
-                if (l1 != l0 && l1 < coarse_start_level) {
-                    const int32_t c1 = p2c_ub.GetValue(k * 2 + 1);
-                    if (c1 >= 0) {
-                        du_t += sbwd_g.GetValue(c1);
-                        dv_t += sbwd_g.GetValue(static_cast<int64_t>(max_entries) + c1);
+                    if (l1 != l0 && l1 < coarse_start_level) {
+                        const int32_t c1 = p2c_ub.GetValue(k * 2 + 1);
+                        if (c1 >= 0) {
+                            du_t += sbwd_g.GetValue(c1);
+                            dv_t += sbwd_g.GetValue(static_cast<int64_t>(max_entries) + c1);
+                        }
                     }
                 }
             }
-            du_ub.SetValue(k, du_t);
-            dv_ub.SetValue(k, dv_t);
-            dl_ub.SetValue(k, 0.0f);
+            if (calc_uv) {
+                du_ub.SetValue(k, du_t);
+                dv_ub.SetValue(k, dv_t);
+                dl_ub.SetValue(k, 0.0f);
+            }
         }
         AscendC::PipeBarrier<PIPE_ALL>();
 
@@ -546,7 +606,7 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
                     const int32_t l0 = v05_bwd_floor_f32(lf);
                     const int32_t l1 = (l0 + 1 < levels) ? (l0 + 1) : l0;
                     const float t = lf - static_cast<float>(l0);
-                    const uint32_t active_lod = (raw_lf >= 0.0f && raw_lf < max_lod) ? 1u : 0u;
+                    const uint32_t active_lod = (calc_uv && raw_lf >= 0.0f && raw_lf < max_lod) ? 1u : 0u;
 
                     if (active_lod != 0u) {
                         float dl_delta = 0.0f;
@@ -584,17 +644,19 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
                         const int32_t y1 = v05_bwd_map_idx(iy0 + 1, lh, boundary);
                         const float g_lv = g_out * lw_weight;
                         const int32_t c_off = coff_g.GetValue(lv) + c * lh * lw;
-                        const float v00 = c_ub.GetValue(c_off + y0 * lw + x0);
-                        const float v10 = c_ub.GetValue(c_off + y0 * lw + x1);
-                        const float v01 = c_ub.GetValue(c_off + y1 * lw + x0);
-                        const float v11 = c_ub.GetValue(c_off + y1 * lw + x1);
-                        const float r0 = v00 + fx * (v10 - v00);
-                        const float r1 = v01 + fx * (v11 - v01);
-                        const float sval = r0 + fy * (r1 - r0);
-                        du_ub.SetValue(k, du_ub.GetValue(k) +
-                            g_lv * ((v10 - v00) * (1.0f - fy) + (v11 - v01) * fy) * static_cast<float>(lw));
-                        dv_ub.SetValue(k, dv_ub.GetValue(k) + g_lv * (r1 - r0) * static_cast<float>(lh));
-                        if (active_lod != 0u) dl_ub.SetValue(k, dl_ub.GetValue(k) + g_out * sval * lod_sign);
+                        if (calc_uv) {
+                            const float v00 = c_ub.GetValue(c_off + y0 * lw + x0);
+                            const float v10 = c_ub.GetValue(c_off + y0 * lw + x1);
+                            const float v01 = c_ub.GetValue(c_off + y1 * lw + x0);
+                            const float v11 = c_ub.GetValue(c_off + y1 * lw + x1);
+                            const float r0 = v00 + fx * (v10 - v00);
+                            const float r1 = v01 + fx * (v11 - v01);
+                            const float sval = r0 + fy * (r1 - r0);
+                            du_ub.SetValue(k, du_ub.GetValue(k) +
+                                g_lv * ((v10 - v00) * (1.0f - fy) + (v11 - v01) * fy) * static_cast<float>(lw));
+                            dv_ub.SetValue(k, dv_ub.GetValue(k) + g_lv * (r1 - r0) * static_cast<float>(lh));
+                            if (active_lod != 0u) dl_ub.SetValue(k, dl_ub.GetValue(k) + g_out * sval * lod_sign);
+                        }
                         const float w00 = (1.0f - fx) * (1.0f - fy);
                         const float w10 = fx * (1.0f - fy);
                         const float w01 = (1.0f - fx) * fy;
@@ -607,11 +669,13 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
                 }
             }
         }
-        AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::DataCopyPad(duv_g[p0], du_ub, cp_f);
-        AscendC::DataCopyPad(duv_g[n + p0], dv_ub, cp_f);
-        AscendC::DataCopyPad(dlod_g[p0], dl_ub, cp_f);
-        AscendC::PipeBarrier<PIPE_ALL>();
+        if (calc_uv) {
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::DataCopyPad(duv_g[p0], du_ub, cp_f);
+            AscendC::DataCopyPad(duv_g[n + p0], dv_ub, cp_f);
+            AscendC::DataCopyPad(dlod_g[p0], dl_ub, cp_f);
+            AscendC::PipeBarrier<PIPE_ALL>();
+        }
     }
 
     if (coarse_elements > 0) {
@@ -713,23 +777,28 @@ extern "C" void trilinear_v05_backward_do(
     int32_t total_tasks,
     int32_t n,
     int32_t max_entries,
-    int32_t boundary) {
+    int32_t boundary,
+    int32_t need_grad_uv,
+    int32_t storage_dtype) {
     if (total_tasks > 0) {
         trilinear_v05_bwd_fine_kernel<<<blockDim, nullptr, stream>>>(
             swizzled_gm, level_dims_gm, tile_meta_gm, task_meta_gm, tile_off_gm, bin_entries_gm,
             csr_u_gm, csr_v_gm, csr_lod_gm, grad_out_gm, split_d_interior_gm, halo_grad_gm,
-            slot_bwd_gm, channels, tile_elems, halo_strip_elems, levels, total_tasks, n, max_entries);
+            slot_bwd_gm, channels, tile_elems, halo_strip_elems, levels, total_tasks, n, max_entries,
+            need_grad_uv, storage_dtype);
     }
     if (total_fine_tiles > 0) {
         unpack_and_fold_halo_v05_kernel<<<blockDim, nullptr, stream>>>(
             level_dims_gm, level_planar_offsets_gm, tile_meta_gm, split_d_interior_gm,
             halo_grad_gm, d_pyramid_gm, channels, tile_elems, halo_strip_elems, total_fine_tiles);
     }
-    trilinear_v05_bwd_coarse_combine_kernel<<<blockDim, nullptr, stream>>>(
-        coarse_buf_gm, level_dims_gm, level_coarse_offsets_gm, uv_gm, lod_gm, tri_id_gm,
-        pixel_to_csr_gm, slot_fwd_soa_gm, slot_bwd_gm, grad_out_gm, partial_coarse_grad_gm,
-        d_uv_gm, d_lod_gm, channels, levels, coarse_start_level, coarse_elements,
-        n, max_entries, boundary);
+    if (need_grad_uv != 0 || (coarse_start_level < levels && coarse_elements > 0)) {
+        trilinear_v05_bwd_coarse_combine_kernel<<<blockDim, nullptr, stream>>>(
+            coarse_buf_gm, level_dims_gm, level_coarse_offsets_gm, uv_gm, lod_gm, tri_id_gm,
+            pixel_to_csr_gm, slot_fwd_soa_gm, slot_bwd_gm, grad_out_gm, partial_coarse_grad_gm,
+            d_uv_gm, d_lod_gm, channels, levels, coarse_start_level, coarse_elements,
+            n, max_entries, boundary, need_grad_uv);
+    }
     if (coarse_start_level < levels && coarse_elements > 0) {
         reduce_coarse_grad_v05_kernel<<<1, nullptr, stream>>>(
             partial_coarse_grad_gm, level_dims_gm, level_planar_offsets_gm,
