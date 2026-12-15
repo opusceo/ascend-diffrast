@@ -641,7 +641,7 @@ class TrilinearV04OfflineTests(unittest.TestCase):
         finally:
             setattr(_Extension, "trilinear_v04_forward", original)
         with self.assertRaises(ValueError):
-            self._interp(backend="v05")
+            self._interp(backend="v06")
 
     def test_cross_stream_calls_are_serialized(self):
         cache = self._cache(frozen=True)

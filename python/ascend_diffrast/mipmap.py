@@ -18,7 +18,7 @@ import torch
 
 WRAP = 0
 CLAMP = 1
-_VALID_TRILINEAR_BACKENDS = ("v03", "v04")
+_VALID_TRILINEAR_BACKENDS = ("v03", "v04", "v05")
 _DEFAULT_TRILINEAR_BACKEND = "v03"
 _GRAPH_LEASE_IDS = itertools.count(1)
 
@@ -31,11 +31,41 @@ def _validate_trilinear_backend(backend: Optional[str]) -> str:
     if backend is None:
         return _DEFAULT_TRILINEAR_BACKEND
     if not isinstance(backend, str):
-        raise ValueError("backend must be 'v03' or 'v04'")
+        raise ValueError("backend must be 'v03', 'v04', or 'v05'")
     key = backend.lower()
     if key not in _VALID_TRILINEAR_BACKENDS:
-        raise ValueError("backend must be 'v03' or 'v04'")
+        raise ValueError("backend must be 'v03', 'v04', or 'v05'")
     return key
+
+
+def _estimate_fine_tiles(h: int, w: int, channels: int, coarse_budget_bytes: int) -> int:
+    sizes = [(h, w)]
+    while sizes[-1][0] != 1 or sizes[-1][1] != 1:
+        sizes.append(((sizes[-1][0] + 1) // 2, (sizes[-1][1] + 1) // 2))
+    used = 0
+    coarse_start = len(sizes)
+    if coarse_budget_bytes > 0:
+        for lv in range(len(sizes) - 1, -1, -1):
+            lh, lw = sizes[lv]
+            elems = ((channels * lh * lw + 7) // 8) * 8
+            nxt = used + elems * 4
+            if nxt > coarse_budget_bytes:
+                break
+            used = nxt
+            coarse_start = lv
+    total = 0
+    for lv in range(coarse_start):
+        lh, lw = sizes[lv]
+        total += ((lw + 31) // 32) * ((lh + 31) // 32)
+    return total
+
+
+def _should_use_v05(h: int, w: int, channels: int, coarse_budget_bytes: int, backend: str) -> bool:
+    if backend == "v05" or channels != 3:
+        return True
+    if backend == "v04":
+        return _estimate_fine_tiles(h, w, channels, coarse_budget_bytes) > 8192
+    return False
 
 
 def get_trilinear_backend() -> str:
@@ -615,8 +645,8 @@ def _validate_base_shape(base_shape: Tuple[int, int]) -> Tuple[int, int]:
 def mipmap_level(tex: torch.Tensor, block_dim: int = 32) -> torch.Tensor:
     """Compute one area-weighted NPOT mipmap level on the NPU."""
     _check_npu_fp32_tensor(tex, "tex")
-    if tex.dim() != 3 or tex.shape[0] != 3:
-        raise ValueError("tex must have shape [3, H, W]")
+    if tex.dim() != 3 or tex.shape[0] < 1:
+        raise ValueError("tex must have shape [C, H, W] with C >= 1")
     block_dim = _validate_block_dim(block_dim)
     _C = _load_extension("mipmap_level")
     return _C.mipmap_level(tex.contiguous(), block_dim)
@@ -629,8 +659,8 @@ def mipmap_level_backward(
 ) -> torch.Tensor:
     """Adjoint of one area-weighted NPOT mipmap level."""
     _check_npu_fp32_tensor(grad_out, "grad_out")
-    if grad_out.dim() != 3 or grad_out.shape[0] != 3:
-        raise ValueError("grad_out must have shape [3, OH, OW]")
+    if grad_out.dim() != 3 or grad_out.shape[0] < 1:
+        raise ValueError("grad_out must have shape [C, OH, OW] with C >= 1")
     h, w = _validate_base_shape(input_shape)
     if tuple(grad_out.shape[1:]) != ((h + 1) // 2, (w + 1) // 2):
         raise ValueError("grad_out shape does not match input_shape")
@@ -642,8 +672,8 @@ def mipmap_level_backward(
 def build_mipmap_pyramid(tex: torch.Tensor, block_dim: int = 32) -> torch.Tensor:
     """Build a 512B-aligned packed area-weighted NPOT mipmap pyramid on the NPU."""
     _check_npu_fp32_tensor(tex, "tex")
-    if tex.dim() != 3 or tex.shape[0] != 3:
-        raise ValueError("tex must have shape [3, H, W]")
+    if tex.dim() != 3 or tex.shape[0] < 1:
+        raise ValueError("tex must have shape [C, H, W] with C >= 1")
     block_dim = _validate_block_dim(block_dim)
     _C = _load_extension("build_mipmap_pyramid")
     return _C.build_mipmap_pyramid(tex.contiguous(), block_dim)
@@ -653,15 +683,20 @@ def pullback_mipmap_pyramid(
     d_levels: torch.Tensor,
     base_shape: Tuple[int, int],
     block_dim: int = 32,
+    channels: int = 3,
 ) -> torch.Tensor:
-    """Pull back packed pyramid gradients to the base texture [3, H, W] on the NPU."""
+    """Pull back packed pyramid gradients to the base texture [C, H, W] on the NPU."""
     _check_npu_fp32_tensor(d_levels, "d_levels")
     if d_levels.dim() != 1:
         raise ValueError("d_levels must be a 1-D packed pyramid gradient tensor")
+    if type(channels) is not int or channels < 1:
+        raise ValueError("channels must be a positive integer")
     h, w = _validate_base_shape(base_shape)
     block_dim = _validate_block_dim(block_dim)
     _C = _load_extension("pullback_mipmap_pyramid")
-    return _C.pullback_mipmap_pyramid(d_levels.contiguous(), h, w, block_dim)
+    if channels == 3:
+        return _C.pullback_mipmap_pyramid(d_levels.contiguous(), h, w, block_dim)
+    return _C.pullback_mipmap_pyramid(d_levels.contiguous(), h, w, block_dim, channels)
 
 
 def _validate_sampling_inputs(
@@ -897,16 +932,53 @@ class _TrilinearTextureFn(torch.autograd.Function):
         frozen_geometry: bool,
         coarse_budget_bytes: int,
     ) -> torch.Tensor:
+        channels = int(tex_soa.shape[0])
         h, w = int(tex_soa.shape[1]), int(tex_soa.shape[2])
-        capturing = _is_current_stream_capturing() if backend == "v04" else False
-        if backend == "v04":
+        use_v05 = _should_use_v05(h, w, channels, coarse_budget_bytes, backend)
+        capturing = _is_current_stream_capturing() if backend in ("v04", "v05") else False
+        if backend in ("v04", "v05"):
             _prepare_plan_cache(plan_cache, capturing)
         pyramid = build_mipmap_pyramid(tex_soa, block_dim=block_dim)
         uv_c = uv_soa.contiguous()
         tri_c = tri_id.contiguous()
         lod_c = lod.contiguous() if lod is not None else None
         uv_da_c = uv_da.contiguous() if uv_da is not None else None
-        if backend == "v04":
+        if use_v05:
+            _C = _load_extension("trilinear_v05_forward")
+            native_cache = None
+            if plan_cache is not None:
+                native_cache = getattr(plan_cache, "_v05_native", None)
+                if native_cache is None:
+                    native_cache = _C.create_trilinear_v05_plan_cache(
+                        h, w, channels, int(uv_c.shape[1]), tex_soa.device,
+                        boundary_mode, coarse_budget_bytes, bool(frozen_geometry)
+                    )
+                    plan_cache._v05_native = native_cache
+            else:
+                native_cache = _C.create_trilinear_v05_plan_cache(
+                    h, w, channels, int(uv_c.shape[1]), tex_soa.device,
+                    boundary_mode, coarse_budget_bytes, bool(frozen_geometry)
+                )
+            out = _C.trilinear_v05_forward(
+                pyramid.contiguous(),
+                h,
+                w,
+                channels,
+                uv_c,
+                tri_c,
+                lod_c,
+                uv_da_c,
+                boundary_mode,
+                block_dim,
+                native_cache,
+                bool(frozen_geometry),
+                coarse_budget_bytes,
+                0,
+            )
+            ctx.v05_native_cache = native_cache
+            ctx.plan_cache = plan_cache
+            ctx.use_v05 = True
+        elif backend == "v04":
             _C = _load_extension("trilinear_v04_forward")
             capture_lease = 0
             if isinstance(plan_cache, TrilinearV04PlanCache):
@@ -936,6 +1008,7 @@ class _TrilinearTextureFn(torch.autograd.Function):
                 plan_cache if isinstance(plan_cache, TrilinearV04PlanCache)
                 else TrilinearV04PlanCache(active_cache)
             )
+            ctx.use_v05 = False
         else:
             out = trilinear_forward(
                 pyramid,
@@ -949,6 +1022,7 @@ class _TrilinearTextureFn(torch.autograd.Function):
                 backend="v03",
             )
             ctx.plan_cache = None
+            ctx.use_v05 = False
         ctx.save_for_backward(
             pyramid,
             uv_c,
@@ -959,6 +1033,7 @@ class _TrilinearTextureFn(torch.autograd.Function):
         ctx.has_lod = lod is not None
         ctx.has_uv_da = uv_da is not None
         ctx.base_shape = (h, w)
+        ctx.channels = channels
         ctx.boundary_mode = boundary_mode
         ctx.block_dim = block_dim
         ctx.backend = backend
@@ -970,6 +1045,29 @@ class _TrilinearTextureFn(torch.autograd.Function):
         pyramid, uv_soa, tri_id, lod_saved, uv_da_saved = ctx.saved_tensors
         lod = lod_saved if ctx.has_lod else None
         uv_da = uv_da_saved if ctx.has_uv_da else None
+        if getattr(ctx, "use_v05", False):
+            _C = _load_extension("trilinear_v05_backward")
+            d_levels, d_uv, d_lod, d_uv_da = _C.trilinear_v05_backward(
+                pyramid.contiguous(),
+                ctx.base_shape[0],
+                ctx.base_shape[1],
+                ctx.channels,
+                uv_soa,
+                tri_id,
+                grad_out_soa.contiguous(),
+                lod,
+                uv_da,
+                ctx.boundary_mode,
+                ctx.has_lod,
+                ctx.block_dim,
+                ctx.v05_native_cache,
+                ctx.coarse_budget_bytes,
+                0,
+            )
+            d_tex = pullback_mipmap_pyramid(
+                d_levels, ctx.base_shape, block_dim=ctx.block_dim, channels=ctx.channels
+            )
+            return d_tex, d_uv, None, d_lod, d_uv_da, None, None, None, None, None, None
         d_levels, d_uv, d_lod, d_uv_da = trilinear_backward(
             pyramid,
             ctx.base_shape,
@@ -1003,16 +1101,18 @@ def trilinear_texture(
     frozen_geometry: bool = False,
     coarse_budget_bytes: int = 81920,
 ) -> torch.Tensor:
-    """End-to-end differentiable trilinear mipmap sampling over planar SoA [3, H, W] on NPU."""
+    """End-to-end differentiable trilinear mipmap sampling over planar SoA [C, H, W] on NPU."""
     _check_npu_fp32_tensor(tex_soa, "tex_soa")
-    if tex_soa.dim() != 3 or tex_soa.shape[0] != 3:
-        raise ValueError("tex_soa must have shape [3, H, W]")
+    if tex_soa.dim() != 3 or tex_soa.shape[0] < 1:
+        raise ValueError("tex_soa must have shape [C, H, W] with C >= 1")
     _check_npu_fp32_tensor(rast_soa, "rast_soa")
     if rast_soa.dim() != 2 or rast_soa.shape[0] != 4:
         raise ValueError("rast_soa must have shape [4, N]")
     mode = _validate_boundary(boundary_mode)
     bdim = _validate_block_dim(block_dim)
     selected = _validate_trilinear_backend(backend)
+    if selected == "v03" and tex_soa.shape[0] != 3:
+        raise ValueError("v03 backend only supports 3-channel textures; use backend='v04' or 'v05'")
     budget = _validate_coarse_budget(coarse_budget_bytes)
     _check_npu_fp32_tensor(uv_soa, "uv_soa")
     if uv_soa.shape != (2, rast_soa.shape[1]):

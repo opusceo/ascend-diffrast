@@ -33,6 +33,9 @@ ascendc_library(rasterize_kernels STATIC
     trilinear_v04_postman_kernel.cpp
     trilinear_v04_forward_kernel.cpp
     trilinear_v04_backward_kernel.cpp
+    trilinear_v05_kernel.cpp
+    trilinear_v05_backward_kernel.cpp
+    interpolate_v05_kernel.cpp
 )
 set_target_properties(rasterize_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -74,6 +77,10 @@ add_executable(test_trilinear_plan
 
 add_executable(test_trilinear_v04_plan
     tests/test_trilinear_v04_plan.cpp
+)
+
+add_executable(test_v05_plan
+    tests/test_v05_plan.cpp
 )
 
 add_executable(test_trilinear_v04_cache_state

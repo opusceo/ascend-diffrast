@@ -32,7 +32,8 @@ extern "C" __global__ __aicore__ void mipmap_vertical_backward_kernel(
     int32_t H,
     int32_t OW,
     int32_t OH,
-    uint32_t den) {
+    uint32_t den,
+    int32_t C) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= MIP_BWD_NUM_CORES) {
         return;
@@ -60,7 +61,7 @@ extern "C" __global__ __aicore__ void mipmap_vertical_backward_kernel(
     count_g.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(inv_count_gm));
 
     const float inv_den = 1.0f / static_cast<float>(static_cast<int32_t>(den));
-    const int32_t total_lines = 3 * H;
+    const int32_t total_lines = C * H;
     AscendC::DataCopyExtParams copy_params{1, 0, 0, 0, 0};
 
     for (int32_t line = cid; line < total_lines; line += static_cast<int32_t>(AscendC::GetBlockNum())) {
@@ -116,7 +117,8 @@ extern "C" __global__ __aicore__ void mipmap_horizontal_backward_kernel(
     int32_t H,
     int32_t OW,
     int32_t W,
-    uint32_t den) {
+    uint32_t den,
+    int32_t C) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= MIP_BWD_NUM_CORES) {
         return;
@@ -142,7 +144,7 @@ extern "C" __global__ __aicore__ void mipmap_horizontal_backward_kernel(
     count_g.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(inv_count_gm));
 
     const float inv_den = 1.0f / static_cast<float>(static_cast<int32_t>(den));
-    const int32_t total_lines = 3 * H;
+    const int32_t total_lines = C * H;
     AscendC::DataCopyExtParams copy_params{1, 0, 0, 0, 0};
 
     for (int32_t line = cid; line < total_lines; line += static_cast<int32_t>(AscendC::GetBlockNum())) {
@@ -192,9 +194,10 @@ extern "C" void launch_mipmap_vertical_backward(
     int32_t H,
     int32_t OW,
     int32_t OH,
-    uint32_t den) {
+    uint32_t den,
+    int32_t C = 3) {
     mipmap_vertical_backward_kernel<<<blockDim, nullptr, stream>>>(
-        grad_out_gm, d_workspace_gm, inv_out_gm, inv_num_gm, inv_count_gm, H, OW, OH, den);
+        grad_out_gm, d_workspace_gm, inv_out_gm, inv_num_gm, inv_count_gm, H, OW, OH, den, C);
 }
 
 extern "C" void launch_mipmap_horizontal_backward(
@@ -208,9 +211,10 @@ extern "C" void launch_mipmap_horizontal_backward(
     int32_t H,
     int32_t OW,
     int32_t W,
-    uint32_t den) {
+    uint32_t den,
+    int32_t C = 3) {
     mipmap_horizontal_backward_kernel<<<blockDim, nullptr, stream>>>(
-        d_workspace_gm, d_input_gm, inv_out_gm, inv_num_gm, inv_count_gm, H, OW, W, den);
+        d_workspace_gm, d_input_gm, inv_out_gm, inv_num_gm, inv_count_gm, H, OW, W, den, C);
 }
 
 // Host-side integration point for the adjoint of one level. The caller
@@ -233,11 +237,12 @@ extern "C" void mipmap_level_backward_do(
     int32_t OH,
     int32_t OW,
     uint32_t width_den,
-    uint32_t height_den) {
+    uint32_t height_den,
+    int32_t C = 3) {
     launch_mipmap_vertical_backward(stream, blockDim, grad_out_gm, d_workspace_gm,
                                     height_inv_out_gm, height_inv_num_gm, height_inv_count_gm,
-                                    H, OW, OH, height_den);
+                                    H, OW, OH, height_den, C);
     launch_mipmap_horizontal_backward(stream, blockDim, d_workspace_gm, d_input_gm,
                                       width_inv_out_gm, width_inv_num_gm, width_inv_count_gm,
-                                      H, OW, W, width_den);
+                                      H, OW, W, width_den, C);
 }

@@ -4,13 +4,34 @@
 
 **[English](README.md) | [中文](README_zh.md)** · [`CHANGELOG.md`](CHANGELOG.md) · [`nvdiffrast` 迁移指南 (ZH)](docs/MIGRATION_NVDIFFRAST_zh.md) · [Migration (EN)](docs/MIGRATION_NVDIFFRAST.md)
 
-**最新版本：`v0.4.0`** — Shared Postman CSR + `33×33` Tile-Swizzled 纹理布局 + `80 KB` UB 常驻粗层级，支持可选计划复用（`plan_cache` / `frozen_geometry`），已在 **华为昇腾 910C（CANN 9.0.0）** 实测验证：`512²×8` 随机 UV 三线性纹理相比 `v0.3.0` 提速 **`6.12×`**（`frozen_geometry` 时 `7.08×`），**34/34 NPU 测试 PASS**，**0 NaN/Inf**。
+**最新版本：`v0.5.0`** — 在 `v0.4.0` Shared Postman / `33×33` Tile-Swizzled 三线性引擎基础上，新增通用 `C` 通道纹理与特征图（`[C, H, W]`，如 RGBA、PBR 材质、可学习特征）、面向大图集（`4096×4608` 及以上）的多轮分箱，以及 `> 32` 三角形网格的零原子 `dr.interpolate` 反向。已在 **华为昇腾 910C（CANN 9.0.0）** 实测验证：**37/37 NPU 测试 PASS**，**0 NaN/Inf**。
 
 ---
 
 ## 中文
 
 `ascend-diffrast` 是一个面向 **华为昇腾 NPU（Ascend 910C / CANN 9.0.0）** 的开源、从零净室实现（clean-room，不含任何 NVIDIA `nvdiffrast` 代码）的原生 **Ascend C（AI Vector SIMD）** 可微 3D 三角形光栅化与 Mipmap 纹理引擎，热路径零 Python 开销。
+
+### v0.5.0 核心亮点（华为昇腾 910C 实测）
+
+- **通用 `C` 通道纹理与特征图（`[C, H, W]`）：** 原生 Mipmap 金字塔与三线性采样（前向 + 反向）支持任意通道数，已验证 `C ∈ {1, 3, 4, 8, 16}`，可一次调用优化完整 PBR 材质或可学习特征图；规划器预先检查 AI Core UB 预算，超限时 Fail-Closed 并给出明确错误。
+- **多轮分箱支持大图集：** 取消原 `8192` 精细瓦片上限，按静态形状分轮分箱（兼容 `NPUGraph`、零 GM 原子操作、31 位索引保护），`4096×4608` 及更大图集可原生运行。
+- **`> 32` 三角形的 `dr.interpolate` 反向：** 确定性、零原子的 Triangle-Group CSR 归约（每组 32 个三角形），最多 `70,596` 个三角形与 FP64 参考对齐（`<= 1e-4`，未覆盖像素严格为 0）；`<= 32` 三角形的单核快速路径保持不变。
+- **优化的 `v05` 内核：** `grad_out` 以 256 像素批量读入 UB、空批次提前跳过、通道外层循环，在 `224 KiB` UB 预算内直至 `C = 16` 保持高效反向。
+- **即插即用 API：** `dr.trilinear_texture` / `dr.interpolate_trilinear` 新增 `backend="v05"`，兼容现有 `plan_cache` / `frozen_geometry`；`C != 3` 或超出 `v04` 瓦片上限的图集自动启用 `v05`，默认后端仍为 `"v03"`，现有代码无需修改。
+
+#### `v05` 多通道三线性纹理（Ascend 910C，`512² × 8` 视角，相干 UV，`frozen_geometry=True`，3 次运行中位数）
+
+| 通道数 `C` | 典型用途 | 前向 + 反向 (ms) | 吞吐量 |
+|---:|---|---:|---:|
+| `1` | 灰度 / 掩码 / 单通道特征 | **`78.93`** | **`26.57 Mpx/s`** |
+| `4` | RGBA | `238.41` | `8.80 Mpx/s` |
+| `8` | PBR 材质（albedo + normal + roughness + metallic） | `444.21` | `4.72 Mpx/s` |
+| `16` | 可学习特征图 | `862.32` | `2.43 Mpx/s` |
+
+- **37/37** 项 NPU 实测测试 **PASS**（严格预检，`0` 跳过）：新增 `v0.5.0` 测试（`C ∈ {1, 3, 4, 8, 16}` 伴随恒等式、`4096×4608` 多轮分箱图集、33 / 257 / 70,596 三角形 `dr.interpolate` 反向）以及 `v0.3.0` 与 `v0.4.0` 全量回归，**0 NaN/Inf**。
+
+---
 
 ### v0.4.0 核心亮点（华为昇腾 910C 实测）
 
@@ -124,7 +145,7 @@ python examples/quickstart_v03.py
 ```bash
 source "${ASCEND_HOME_PATH}/set_env.sh"
 python -m pip install --no-build-isolation --no-deps .
-python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.4.0
+python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.5.0
 python tests/npu_preflight.py                                                 # 严格 NPU 预检：34 项测试，0 跳过
 ```
 

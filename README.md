@@ -4,13 +4,36 @@
 
 **[English](#english) | [中文](#中文)** · [`README_zh.md`](README_zh.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`nvdiffrast` Migration (EN)](docs/MIGRATION_NVDIFFRAST.md) · [迁移指南 (ZH)](docs/MIGRATION_NVDIFFRAST_zh.md)
 
-**Latest release: `v0.4.0`** — Shared Postman CSR + `33×33` tile-swizzled texture layout + `80 KB` UB-resident coarse levels, with optional plan reuse (`plan_cache` / `frozen_geometry`), verified live on **Huawei Ascend 910C (CANN 9.0.0)**: **`6.12×`** faster (`7.08×` with `frozen_geometry`) than `v0.3.0` on `512²×8` random-UV trilinear texturing, **34/34 NPU tests PASS**, **0 NaN/Inf**.
+**Latest release: `v0.5.0`** — general `C`-channel textures and feature maps (`[C, H, W]`, e.g. RGBA, PBR material stacks, learned features), multi-pass binning for large texture atlases (`4096×4608` and beyond) and an atomic-free `dr.interpolate` backward for meshes with more than 32 triangles, on top of the `v0.4.0` Shared Postman / `33×33` tile-swizzled trilinear engine. Verified live on **Huawei Ascend 910C (CANN 9.0.0)**: **37/37 NPU tests PASS**, **0 NaN/Inf**.
 
 ---
 
 ## English
 
 `ascend-diffrast` is an open-source, clean-room differentiable 3D triangle rasterizer and mipmapped texture engine written from scratch in native **Ascend C** (AI Vector SIMD) for **Huawei Ascend NPU** (Ascend 910C / CANN 9.0.0) with zero Python in the hot path (contains no code derived from NVIDIA `nvdiffrast`).
+
+### What's New in v0.5.0 (Measured on Huawei Ascend 910C)
+
+Hardware: Huawei Ascend 910C (`Ascend910_9362`), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`, FP32.
+
+- **General `C`-channel textures & feature maps (`[C, H, W]`):** native mipmap pyramids and trilinear sampling (forward + backward) for any channel count, verified for `C ∈ {1, 3, 4, 8, 16}`. Optimize a full PBR material stack or a learned feature map in one call instead of looping over RGB slices. The host planner checks the AI Core UB budget up front and fails closed with a clear error instead of overflowing.
+- **Large atlases via multi-pass binning:** the previous `8192` fine-tile limit is gone. Fine tiles are binned in static-shape passes (`NPUGraph` compatible, zero GM atomics, guarded 31-bit indexing), so `4096×4608` atlases and larger run natively.
+- **`dr.interpolate` backward for `> 32` triangles:** a deterministic, atomic-free Triangle-Group CSR reduction (groups of 32 triangles); verified up to `70,596` triangles against an FP64 reference (`<= 1e-4`, exact zeros on uncovered pixels). The single-kernel fast path for `<= 32` triangles is unchanged.
+- **Optimized `v05` kernels:** UB-batched `grad_out` reads (256-pixel batches), early skip of empty batches and a channel-outer inner loop keep the backward pass efficient up to `C = 16` within the `224 KiB` UB budget.
+- **Drop-in API:** `backend="v05"` for `dr.trilinear_texture` and `dr.interpolate_trilinear`, working with the existing `plan_cache` / `frozen_geometry` reuse. `v05` is selected automatically for `C != 3` textures and for atlases that exceed the `v04` tile limit; the default backend stays `"v03"`, so existing code keeps working unchanged.
+
+#### Multi-Channel Trilinear Texturing with `v05` (Ascend 910C, `512² × 8` Views, Coherent UV, `frozen_geometry=True`, Median of 3 Runs)
+
+| Channels `C` | Example use | Fwd + Bwd (ms) | Throughput |
+|---:|---|---:|---:|
+| `1` | grayscale / mask / single feature | **`78.93`** | **`26.57 Mpx/s`** |
+| `4` | RGBA | `238.41` | `8.80 Mpx/s` |
+| `8` | PBR stack (albedo + normal + roughness + metallic) | `444.21` | `4.72 Mpx/s` |
+| `16` | learned feature map | `862.32` | `2.43 Mpx/s` |
+
+- **37/37** live NPU tests **PASS** (strict preflight, `0` skipped): the new `v0.5.0` suite (adjoint identity for `C ∈ {1, 3, 4, 8, 16}`, a `4096×4608` multi-pass atlas, `dr.interpolate` backward for 33 / 257 / 70,596 triangles) plus the full `v0.3.0` and `v0.4.0` regression suites, **0 NaN/Inf**.
+
+---
 
 ### What's New in v0.4.0 (Measured on Huawei Ascend 910C)
 
@@ -139,6 +162,14 @@ finally:
     step.release()
 ```
 
+Multi-channel `v0.5.0` snippet (e.g. an 8-channel PBR material atlas):
+
+```python
+tex = torch.rand(8, 2048, 2048, device=dev, requires_grad=True)   # [C, H, W], any C >= 1
+pred = dr.trilinear_texture(tex, uv_soa, rast, lod=lod, backend="v05",
+                            plan_cache=cache, frozen_geometry=True)
+```
+
 Migrating from `nvdiffrast`? See the [migration guide](docs/MIGRATION_NVDIFFRAST.md) ([中文](docs/MIGRATION_NVDIFFRAST_zh.md)).
 
 ### Supported Environment Matrix & Build / Install
@@ -153,7 +184,7 @@ Migrating from `nvdiffrast`? See the [migration guide](docs/MIGRATION_NVDIFFRAST
 ```bash
 source "${ASCEND_HOME_PATH}/set_env.sh"
 python -m pip install --no-build-isolation --no-deps .
-python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.4.0
+python -c 'import torch_npu, ascend_diffrast as dr; print(dr.__version__)'  # 0.5.0
 python tests/npu_preflight.py                                                 # strict NPU preflight: 34 tests, 0 skips
 ```
 
@@ -170,6 +201,14 @@ python tests/npu_preflight.py                                                 # 
 ## 中文
 
 `ascend-diffrast` 是一个面向 **华为昇腾 NPU（Ascend 910C / CANN 9.0.0）** 的开源、从零净室实现（clean-room，不含任何 NVIDIA `nvdiffrast` 代码）的原生 **Ascend C（AI Vector SIMD）** 可微 3D 光栅化与三线性 Mipmap 纹理引擎，热路径零 Python 开销。详细中文文档见 [`README_zh.md`](README_zh.md)。
+
+### v0.5.0 核心亮点（华为昇腾 910C 实测）
+
+- **通用 `C` 通道纹理与特征图（`[C, H, W]`）：** Mipmap 与三线性采样（前向 + 反向）支持任意通道数，已验证 `C ∈ {1, 3, 4, 8, 16}`，可一次优化完整 PBR 材质或可学习特征图。
+- **多轮分箱支持大图集：** 取消 `8192` 精细瓦片上限，`4096×4608` 及更大图集可原生运行，保持 `NPUGraph` 静态形状与零 GM 原子操作。
+- **`> 32` 三角形的 `dr.interpolate` 反向：** 确定性、零原子的 Triangle-Group CSR 归约，最多 `70,596` 个三角形与 FP64 参考对齐（`<= 1e-4`）。
+- **即插即用：** 新增 `backend="v05"`，兼容 `plan_cache` / `frozen_geometry`；`C != 3` 或超大图集时自动启用，默认后端仍为 `"v03"`。
+- **验证：** 37/37 NPU 测试 PASS（含 `v0.3.0` 与 `v0.4.0` 全量回归），0 NaN/Inf。
 
 ### v0.4.0 核心亮点（华为昇腾 910C 实测）
 

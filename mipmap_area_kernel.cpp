@@ -37,7 +37,8 @@ extern "C" __global__ __aicore__ void mipmap_horizontal_area_kernel(
     int32_t H,
     int32_t W,
     int32_t OW,
-    uint32_t den) {
+    uint32_t den,
+    int32_t C) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= MIP_NUM_CORES) {
         return;
@@ -63,7 +64,7 @@ extern "C" __global__ __aicore__ void mipmap_horizontal_area_kernel(
     count_g.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(count_gm));
 
     const float inv_den = 1.0f / static_cast<float>(static_cast<int32_t>(den));
-    const int32_t total_lines = 3 * H;
+    const int32_t total_lines = C * H;
     AscendC::DataCopyExtParams copy_params{1, 0, 0, 0, 0};
 
     for (int32_t line = cid; line < total_lines; line += static_cast<int32_t>(AscendC::GetBlockNum())) {
@@ -117,7 +118,8 @@ extern "C" __global__ __aicore__ void mipmap_vertical_area_kernel(
     int32_t H,
     int32_t OW,
     int32_t OH,
-    uint32_t den) {
+    uint32_t den,
+    int32_t C) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= MIP_NUM_CORES) {
         return;
@@ -147,7 +149,7 @@ extern "C" __global__ __aicore__ void mipmap_vertical_area_kernel(
     count_g.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(count_gm));
 
     const float inv_den = 1.0f / static_cast<float>(static_cast<int32_t>(den));
-    const int32_t total_lines = 3 * OH;
+    const int32_t total_lines = C * OH;
     AscendC::DataCopyExtParams copy_params{1, 0, 0, 0, 0};
 
     for (int32_t line = cid; line < total_lines; line += static_cast<int32_t>(AscendC::GetBlockNum())) {
@@ -207,9 +209,10 @@ extern "C" void launch_mipmap_horizontal_area(
     int32_t H,
     int32_t W,
     int32_t OW,
-    uint32_t den) {
+    uint32_t den,
+    int32_t C = 3) {
     mipmap_horizontal_area_kernel<<<blockDim, nullptr, stream>>>(
-        in_gm, workspace_gm, first_gm, num_gm, count_gm, H, W, OW, den);
+        in_gm, workspace_gm, first_gm, num_gm, count_gm, H, W, OW, den, C);
 }
 
 extern "C" void launch_mipmap_vertical_area(
@@ -223,9 +226,10 @@ extern "C" void launch_mipmap_vertical_area(
     int32_t H,
     int32_t OW,
     int32_t OH,
-    uint32_t den) {
+    uint32_t den,
+    int32_t C = 3) {
     mipmap_vertical_area_kernel<<<blockDim, nullptr, stream>>>(
-        workspace_gm, out_gm, first_gm, num_gm, count_gm, H, OW, OH, den);
+        workspace_gm, out_gm, first_gm, num_gm, count_gm, H, OW, OH, den, C);
 }
 
 // Host-side integration point for one level. The caller supplies the
@@ -248,11 +252,12 @@ extern "C" void mipmap_level_do(
     int32_t OH,
     int32_t OW,
     uint32_t width_den,
-    uint32_t height_den) {
+    uint32_t height_den,
+    int32_t C = 3) {
     launch_mipmap_horizontal_area(stream, blockDim, in_gm, workspace_gm,
                                   width_first_gm, width_num_gm, width_count_gm,
-                                  H, W, OW, width_den);
+                                  H, W, OW, width_den, C);
     launch_mipmap_vertical_area(stream, blockDim, workspace_gm, out_gm,
                                 height_first_gm, height_num_gm, height_count_gm,
-                                H, OW, OH, height_den);
+                                H, OW, OH, height_den, C);
 }

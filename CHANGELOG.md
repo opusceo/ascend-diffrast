@@ -3,6 +3,32 @@
 All notable changes to `ascend-diffrast` are documented here.
 Quantitative claims cite a file in this package or the verified Ascend 910C experiment logs.
 
+## v0.5.0 — 2026-12-15
+
+Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`.
+
+### Added
+- **General `C`-channel textures and feature maps (`[C, H, W]` SoA):** area-weighted mipmap build and gradient pullback generalized from `C = 3` to any `C >= 1` (`mipmap_area_kernel.cpp`, `mipmap_area_backward_kernel.cpp`), plus new trilinear forward/backward kernels (`trilinear_v05_kernel.cpp`, `trilinear_v05_backward_kernel.cpp`) and host planner (`trilinear_v05_plan.h`). Swizzled `33×33` tiles are padded to 512 B per tile (`C = 3` layout identical to `v0.4.0`); the planner computes the UB budget up front (`224 KiB` safe limit) and fails closed with `TRILINEAR_V05_UB_BUDGET_EXCEEDED`.
+- **Multi-pass chunked binning:** removes the `kMaxBinnedTiles = 8192` limit by binning fine tiles in passes of `<= 8192` tiles with fully static shapes (`NPUGraph` compatible), zero GM atomics and guarded 31-bit indexing; `4096×4608` atlases (`>= 3` passes) run natively.
+- **`dr.interpolate` backward for `numTris > 32` (`interpolate_v05_kernel.cpp`, `interpolate_v05_plan.h`):** Triangle-Group CSR reduction (groups of 32 triangles, multi-pass group binning, deterministic atomic-free `dAttr` accumulation in UB). The `<= 32` fast path is kept.
+- **`backend="v05"`** for `trilinear_texture` / `interpolate_trilinear`, reusing `create_trilinear_plan_cache` / `frozen_geometry`. `v05` is selected automatically for `C != 3` textures and when a `v04` request would exceed `8192` fine tiles; the global default remains `"v03"`.
+- Tests: `tests/test_v05_plan.cpp` (host planners, FP64 reference for the interpolate backward), `tests/test_v05_offline.py` (API and dispatch), `tests/test_v05_npu.py` (live NPU).
+
+### Changed
+- `v05` backward kernels read `grad_out` through 1D UB batches of 256 pixels, skip batches without coverage, and use a channel-outer loop in the fine pass; the forward coarse-combine pass hoists per-pixel level weights out of the channel loop.
+
+### Fixed
+- Build fixes for CANN 9.0.0 (`ccec` host lambdas, `torch_npu` graph-capture detection).
+- `int32` tensor pointers in the interpolate/`v05` bindings, contiguous `DataCopyPad` writes for `d_rast` UV gradients, and `[3, C]` attribute indexing consistent with the forward kernel.
+- `TrilinearV05PlanCache` validity is accessed only through `is_valid()` / `mark_valid()` (enforced by `tests/check_mipmap_source.py`).
+
+### Measured on Ascend 910C (live, median of 3 runs, `0 NaN/Inf`)
+- `v05` trilinear texturing, `512² × 8` views, coherent UV, `frozen_geometry=True`, forward + backward: `C = 1` **`78.93 ms`** (**`26.57 Mpx/s`**), `C = 4` `238.41 ms`, `C = 8` `444.21 ms`, `C = 16` `862.32 ms`.
+
+### Verification
+- Ascend 910C: `tests/test_v05_npu.py` **3/3** PASS and strict preflight `tests/npu_preflight.py` **37/37** PASS (`0` skipped; `v0.3.0` + `v0.4.0` + `v0.5.0` suites).
+- Offline: `test_v05_plan`, `v0.4.0` offline suites and the sdist smoke workflow on Python 3.11 / 3.12.
+
 ## v0.4.0 — 2026-12-15
 
 Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`, 32 AI Vector Cores), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`.
