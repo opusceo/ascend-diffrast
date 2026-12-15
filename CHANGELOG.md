@@ -3,6 +3,48 @@
 All notable changes to `ascend-diffrast` are documented here.
 Quantitative claims cite a file in this package or the verified Ascend 910C experiment logs.
 
+## v0.4.0 — 2026-12-15
+
+Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`, 32 AI Vector Cores), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`.
+
+### Added
+- **Shared Postman CSR + Payload Packing (`trilinear_v04_postman_kernel.cpp`, `trilinear_v04_plan.h`):** single tile-centric `32×32` CSR sort shared between Forward & Backward (`bin_entries, csr_u, csr_v, csr_lod` written via 4-stream 32B write-combining bursts, `kMaxFineTilesPerPass = 1024`), eliminating duplicate sorting and 4B GM scatter.
+- **Tile-Swizzled `33×33` Layout + Split-Tile Parallelism + `80 KB` Mode B:**
+  - `pack_swizzled_fine_levels_kernel`: prepacks fine mip levels into `[tile_id, 3, 33, 33]` (`13.0 KiB`, 512B-aligned) with 1-texel right/bottom/corner halo for single-`DataCopy` loads.
+  - Raised default Mode B UB-resident budget (`kDefaultCoarseBudgetBytes = 81920`) so `64×64` down to `1×1` (`65,568 B` on `512×512`) stays UB-resident without GM scatter.
+  - Deterministic split-tile `FineTaskMeta` parallelism on fine levels with `< 32` tiles (`128×128` → 32 tasks) + atomic-free reduction and neighbor halo fold in `unpack_and_fold_halo_kernel`.
+- **Temporal Plan Reuse (`create_trilinear_plan_cache`, `frozen_geometry=True`):** static `TrilinearV04PlanCache` workspace handle (`NPUGraph` / `dr.hybrid_autopilot` compatible) that skips Postman sorting completely when geometry is static.
+- **Explicit backend selection:** `interpolate_trilinear(..., backend="v03"|"v04", plan_cache=..., frozen_geometry=..., coarse_budget_bytes=...)` follows the same explicit backend contract as `trilinear_texture`; the global default remains `"v03"`.
+- **Testing & benchmarking:** live-NPU regression suites (`tests/test_trilinear_v04_npu.py`, `tests/test_trilinear_v04_graph_npu.py`), strict preflight (`tests/npu_preflight.py`), offline Python and host C++ tests, and a reproducible A/B runner (`benchmarks/ab_bench.py`, `benchmarks/bench_archive.py`, `benchmarks/bench_process.py`).
+- **Adoption & packaging:**
+  - `nvdiffrast -> ascend-diffrast` API migration guides (`docs/MIGRATION_NVDIFFRAST.md`, `docs/MIGRATION_NVDIFFRAST_zh.md`).
+  - Self-contained examples: `examples/multiview_texture_v04.py` (`v0.4.0` + `frozen_geometry` + `plan_cache`) and `examples/deform_sparse_aa.py` (`SparseAA`).
+  - Improved `setup.py` / `pyproject.toml` (`ASCEND_HOME_PATH` auto-detection, `MAX_JOBS`) and an offline CI workflow (`.github/workflows/ci.yml`: sdist packaging check, offline Python tests, host C++ planner tests).
+
+### Fixed
+- `PlanCacheGraphLease` gives one `TrilinearV04PlanCache` exclusively to one `NPUGraph`; eager use, invalidation, or a second graph fails closed while the graph owns the workspace until `lease.reset()`/`step.release()`.
+- Graph replay validates a frozen identity/version snapshot of every captured geometry tensor before `graph.replay()`; UV, barycentric/raster, LOD/`uv_da`, or `tri_id` updates after capture raise `TRILINEAR_V04_GRAPH_GEOMETRY_CHANGED` while texture updates remain allowed.
+- `TrilinearV04PlanCache` reuses Postman CSR only when UV, LOD/`uv_da`, and `tri_id` are the same versioned tensors, synchronizes cross-stream non-capture reuse (and Python-derived `tri_id`/barycentric UV caches), and always repacks the current mipmap pyramid on backward.
+- `_FusedTexture.backward()` pins the reference backend to `v03`; `NPUGraph` capture reuses the pre-filled workspace via `torch.npu.is_current_stream_capturing()`; `hybrid_autopilot` uses `reset(restore_params=False)` after capture so geometry `_version` is preserved.
+- A/B benchmark workers run in isolated process groups with bounded execution and atomic preservation of partial/failed results.
+
+### Changed
+- `trilinear_v04_backward`: locked default `use_pregather_go=False` after live Ascend 910C A/B testing showed `use_pregather_go=False` outperforms pre-gathering `grad_out` by `8.66 ms` (`UNIFORM_RANDOM_UV`) and `29.45 ms` (`COHERENT_MULTIVIEW_UV`) on `512²×8`.
+- `trilinear_v04_fwd_coarse_combine` & `trilinear_v04_bwd_coarse_combine`: interleaved `[max_entries, 4]` CSR slots and skipped unnecessary `u/v/go` `DataCopyPad` loads on 256-pixel batches with no coarse-level hits.
+
+### Measured on Ascend 910C (median of 3 runs, `0 NaN/Inf`)
+Speedups are quoted as `v0.4.0` (`v0.4.0` with `frozen_geometry=True`) vs. `v0.3.0`.
+- **`UNIFORM_RANDOM_UV` (`512² × 8`):** `705.14 ms` → `115.20 ms` (`99.54 ms` frozen): **`6.12×`** (**`7.08×`** frozen); backward alone `630.93 → 69.85 ms` (**`9.03×`**); `21.07 Mpx/s` frozen.
+- **`COHERENT_MULTIVIEW_UV` (`512² × 8`, `lod=1.25`):** `364.76 ms` → `138.67 ms` (`111.29 ms` frozen): **`2.63×`** (**`3.28×`** frozen); `18.84 Mpx/s` frozen.
+- **`256² × 16`:** `UNIFORM_RANDOM_UV` `318.41 → 60.50 / 52.67 ms` (**`5.26×`**, `6.05×` frozen); `COHERENT_MULTIVIEW_UV` `170.06 → 72.22 / 56.57 ms` (**`2.35×`**, `3.01×` frozen).
+- **`512² × 1`:** `UNIFORM_RANDOM_UV` `91.74 → 21.41 / 17.48 ms` (**`4.28×`**, `5.25×` frozen); `COHERENT_MULTIVIEW_UV` `52.67 → 21.42 / 17.49 ms` (**`2.46×`**, `3.01×` frozen).
+- **End-to-end scenes `S0–S5`:** `S0` `64×64` anchor **`0.92×`** (about 8% slower than `v0.3.0`), `S1` `1.79×` (`2.06×` frozen), `S2` `1.22×` (`1.22×` frozen), `S3` `1.57×` (`1.92×` frozen), `S4` 49,928 tris `2.24×` (`2.71×` frozen), `S5` dynamic geometry `1.37×`.
+- **Memory:** `v0.4.0` allocates about `1.7×` the workspace HBM of `v0.3.0` (`~414 MB` vs. `~243 MB` on `512²×8`).
+
+### Verification
+- Ascend 910C clean build + strict preflight (`tests/npu_preflight.py`): **34/34** NPU tests PASS (`skipped = 0`), including **39/39** golden FP64 vector checks (`81920 B` / `0 B` / `128 B`), `v0.4.0` vs. `v0.3.0` parity, temporal plan reuse, `HybridAutopilot` (`NPUGraph`, `0 NaN/Inf`), graph-lease/replay tests, and **16/16** `v0.3.0` regression tests. Both new examples ran with `0 NaN/Inf`.
+- Offline Python tests and host C++ planner tests (`test_trilinear_v04_plan`, `test_trilinear_v04_cache_state`) PASS.
+
 ## v0.3.0 — 2026-12-14
 
 Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`, 32 AI Vector Cores), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`.

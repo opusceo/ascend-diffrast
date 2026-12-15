@@ -7,7 +7,7 @@ that setuptools 65.5-era metadata loading accepts ``pyproject.toml``.
 
 Usage:
   python scripts/check_sdist_packaging.py
-  python scripts/check_sdist_packaging.py --sdist dist/ascend_diffrast-0.2.2.tar.gz
+  python scripts/check_sdist_packaging.py --sdist dist/ascend_diffrast-0.4.0.tar.gz
 """
 
 from __future__ import annotations
@@ -129,7 +129,32 @@ def check_setuptools_metadata(unpacked: Path) -> None:
             "pyproject project.license-files requires setuptools>=77; "
             "remove it for 910C default setuptools 65.5"
         )
+    project = data.get("project", {})
+    if project.get("name") != "ascend_diffrast" or not project.get("version"):
+        raise RuntimeError("pyproject project.name/version are incomplete")
+
+    init_tree = ast.parse((unpacked / "python/ascend_diffrast/__init__.py").read_text(encoding="utf-8"))
+    init_versions = []
+    for node in init_tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__version__" and isinstance(node.value, ast.Constant):
+                    init_versions.append(node.value.value)
+    setup_tree = ast.parse((unpacked / "setup.py").read_text(encoding="utf-8"))
+    setup_versions = []
+    for node in ast.walk(setup_tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setup":
+            for keyword in node.keywords:
+                if keyword.arg == "version" and isinstance(keyword.value, ast.Constant):
+                    setup_versions.append(keyword.value.value)
+    versions = {project["version"], *init_versions, *setup_versions}
+    if len(versions) != 1 or not init_versions or not setup_versions:
+        raise RuntimeError(
+            f"package version mismatch: pyproject={project['version']!r}, "
+            f"__init__={init_versions!r}, setup.py={setup_versions!r}"
+        )
     print(f"OK   pyproject license form={license_field!r}")
+    print(f"OK   package metadata name=ascend_diffrast version={project['version']}")
 
 
 def main() -> int:
@@ -170,8 +195,22 @@ def main() -> int:
             "setup.py",
             "pyproject.toml",
             "python/ascend_diffrast/__init__.py",
+            "python/ascend_diffrast/mipmap.py",
             "python/ascend_diffrast_ext.cpp",
             "python/fused_pipeline.hpp",
+            "trilinear_v04_plan.h",
+            "trilinear_v04_cache_state.h",
+            "trilinear_v04_forward_kernel.cpp",
+            "trilinear_v04_backward_kernel.cpp",
+            "trilinear_v04_postman_kernel.cpp",
+            "benchmarks/ab_bench.py",
+            "benchmarks/bench_archive.py",
+            "benchmarks/bench_process.py",
+            "tests/test_trilinear_v04_offline.py",
+            "tests/test_trilinear_v04_cache_state.cpp",
+            "tests/test_bench_safety_offline.py",
+            "tests/test_trilinear_v04_graph_npu.py",
+            "tests/npu_preflight.py",
         ]
         missing = [r for r in required if not (root / r).is_file()]
         if missing:

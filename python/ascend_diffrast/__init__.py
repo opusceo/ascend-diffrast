@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from typing import Tuple
 
@@ -212,9 +212,12 @@ from .mipmap import (  # noqa: E402
     WRAP,
     MipmapUnavailableError,
     build_mipmap_pyramid,
+    create_trilinear_plan_cache,
+    get_trilinear_backend,
     mipmap_level,
     mipmap_level_backward,
     pullback_mipmap_pyramid,
+    set_trilinear_backend,
     trilinear_backward,
     trilinear_forward,
     trilinear_texture,
@@ -232,6 +235,9 @@ __all__ = [
     "mipmap_level_backward",
     "build_mipmap_pyramid",
     "pullback_mipmap_pyramid",
+    "create_trilinear_plan_cache",
+    "get_trilinear_backend",
+    "set_trilinear_backend",
     "trilinear_forward",
     "trilinear_backward",
     "trilinear_texture",

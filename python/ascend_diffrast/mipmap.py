@@ -9,16 +9,532 @@ This is a research binding, not a stable production API.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+import itertools
+import threading
 from typing import Optional, Tuple, Union
 
 import torch
 
 WRAP = 0
 CLAMP = 1
+_VALID_TRILINEAR_BACKENDS = ("v03", "v04")
+_DEFAULT_TRILINEAR_BACKEND = "v03"
+_GRAPH_LEASE_IDS = itertools.count(1)
 
 
 class MipmapUnavailableError(RuntimeError):
     """The explicit state returned when the NPU mipmap operator cannot run."""
+
+
+def _validate_trilinear_backend(backend: Optional[str]) -> str:
+    if backend is None:
+        return _DEFAULT_TRILINEAR_BACKEND
+    if not isinstance(backend, str):
+        raise ValueError("backend must be 'v03' or 'v04'")
+    key = backend.lower()
+    if key not in _VALID_TRILINEAR_BACKENDS:
+        raise ValueError("backend must be 'v03' or 'v04'")
+    return key
+
+
+def get_trilinear_backend() -> str:
+    """Return the active default trilinear backend ('v03' or 'v04')."""
+    return _DEFAULT_TRILINEAR_BACKEND
+
+
+def set_trilinear_backend(backend: str) -> str:
+    """Set the default trilinear backend ('v03' or 'v04') for A/B testing."""
+    global _DEFAULT_TRILINEAR_BACKEND
+    _DEFAULT_TRILINEAR_BACKEND = _validate_trilinear_backend(backend)
+    return _DEFAULT_TRILINEAR_BACKEND
+
+
+def _validate_coarse_budget(coarse_budget_bytes: int) -> int:
+    if type(coarse_budget_bytes) is not int or coarse_budget_bytes < 0:
+        raise ValueError("coarse_budget_bytes must be a non-negative integer")
+    return coarse_budget_bytes
+
+
+def _tensor_version(tensor) -> Optional[int]:
+    try:
+        return int(tensor._version)
+    except (AttributeError, RuntimeError):
+        return None
+
+
+def _is_current_stream_capturing() -> bool:
+    query = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+    return bool(query()) if callable(query) else False
+
+
+def _current_npu_stream():
+    getter = getattr(getattr(torch, "npu", None), "current_stream", None)
+    if not callable(getter):
+        raise RuntimeError(
+            "TRILINEAR_V04_PLAN_CACHE_STREAM_UNAVAILABLE: torch.npu.current_stream is required"
+        )
+    return getter()
+
+
+def _same_stream(left, right) -> bool:
+    if left is right:
+        return True
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
+
+
+def _synchronize_stream(stream, reason: str) -> None:
+    if stream is None:
+        return
+    synchronize = getattr(stream, "synchronize", None)
+    if callable(synchronize):
+        synchronize()
+        return
+    fallback = getattr(getattr(torch, "npu", None), "synchronize", None)
+    if callable(fallback):
+        fallback()
+        return
+    raise RuntimeError(
+        f"TRILINEAR_V04_PLAN_CACHE_STREAM_SYNC_UNAVAILABLE: {reason}; refusing unsynchronized reuse"
+    )
+
+
+class PlanCacheGraphLease:
+    """Exclusive graph ownership for one mutable ``TrilinearV04PlanCache`` workspace.
+
+    A lease validates frozen geometry tensor versions before every replay, because
+    replay executes only device graph nodes and does not rerun Python/C++ host
+    checks.  The workspace stays unavailable to eager calls and additional graphs
+    until ``reset()``/``release()`` unloads the graph and returns ownership.
+    """
+
+    def __init__(self, cache, graph, token: int):
+        self._cache = cache
+        self._graph = graph
+        self._token = token
+        self._lifecycle_lock = threading.RLock()
+        self._capturing = False
+        self._released = False
+
+    @property
+    def graph(self):
+        if self._released:
+            raise RuntimeError("TRILINEAR_V04_GRAPH_RELEASED: graph lease has been released")
+        return self._graph
+
+    def capture(self):
+        return _GraphCaptureContext(self)
+
+    def _begin_capture(self) -> None:
+        if self._released or self._capturing:
+            raise RuntimeError("TRILINEAR_V04_GRAPH_INVALID_STATE: cannot begin capture")
+        if _is_current_stream_capturing():
+            raise RuntimeError(
+                "TRILINEAR_V04_GRAPH_CAPTURE_ORDER: enter lease.capture() before torch.npu.graph/"
+                "NPUGraph.capture_begin so streams can be synchronized and ownership acquired"
+            )
+        self._cache._begin_graph_capture(self._token)
+        self._capturing = True
+
+    def _finish_capture(self) -> None:
+        self._cache._finish_graph_capture(self._token)
+        self._capturing = False
+
+    def _abort_capture(self) -> None:
+        self._capturing = False
+        self.reset()
+
+    def verify_replay(self) -> None:
+        with self._lifecycle_lock:
+            if self._released:
+                raise RuntimeError("TRILINEAR_V04_GRAPH_RELEASED: graph lease has been released")
+            self._cache._verify_graph_replay(self._token)
+
+    def replay(self):
+        with self._lifecycle_lock:
+            if self._released or self._graph is None:
+                raise RuntimeError("TRILINEAR_V04_GRAPH_RELEASED: graph lease has been released")
+            self._cache._verify_graph_replay(self._token)
+            return self._graph.replay()
+
+    def reset(self) -> None:
+        with self._lifecycle_lock:
+            if self._released:
+                return
+            graph = self._graph
+            if graph is None:
+                self._released = True
+                return
+            synchronize = getattr(getattr(torch, "npu", None), "synchronize", None)
+            if not callable(synchronize):
+                raise RuntimeError(
+                    "TRILINEAR_V04_GRAPH_RELEASE_SYNC_UNAVAILABLE: cache remains graph-owned"
+                )
+            synchronize()
+            reset = getattr(graph, "reset", None)
+            if not callable(reset):
+                raise RuntimeError(
+                    "TRILINEAR_V04_GRAPH_RESET_UNAVAILABLE: NPUGraph.reset is required before workspace reuse"
+                )
+            try:
+                reset()
+                self._cache._native.release_graph_lease(self._token)
+                self._cache._release_graph(self._token)
+            except Exception:
+                # Ownership stays with the graph if unload/release was not confirmed.
+                raise
+            self._graph = None
+            self._released = True
+
+    release = reset
+
+    def __del__(self):
+        if getattr(self, "_released", True):
+            return
+        try:
+            self.reset()
+        except BaseException:
+            # Fail closed: if graph unload cannot be confirmed, the cache remains owned.
+            pass
+
+
+class _GraphCaptureContext:
+    def __init__(self, lease: PlanCacheGraphLease):
+        self.lease = lease
+
+    def __enter__(self):
+        self.lease._begin_capture()
+        return self.lease
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.lease._finish_capture()
+            return False
+        try:
+            self.lease._abort_capture()
+        except Exception as reset_exc:
+            raise RuntimeError(
+                f"TRILINEAR_V04_GRAPH_ABORT_FAILED: capture failed ({exc_type.__name__}); "
+                f"graph reset/release failed: {reset_exc}; cache remains graph-owned"
+            ) from reset_exc
+        return False
+
+
+def _tri_ids_from_raster(rast, *, rounded: bool):
+    with torch.no_grad() if hasattr(torch, "no_grad") else nullcontext():
+        if rounded:
+            return (rast[3] + 0.5).to(torch.int32).contiguous()
+        return rast[3].to(torch.int32).contiguous()
+
+
+class TrilinearV04PlanCache:
+    """Python owner of a native v04 plan cache and versioned derived geometry.
+
+    The native cache validates UV/LOD/tri_id identities and versions.  This
+    wrapper additionally keeps raster-derived tri_ids and barycentric UVs
+    stable across calls so ``frozen_geometry`` can reuse CSR while only the
+    texture changes.  Any in-place PyTorch update increments the input version
+    and forces a fresh derivation and native Postman rebuild.
+    """
+
+    def __init__(self, native):
+        object.__setattr__(self, "_native", native)
+        object.__setattr__(self, "_lock", threading.RLock())
+        object.__setattr__(self, "_raster_source", None)
+        object.__setattr__(self, "_raster_version", None)
+        object.__setattr__(self, "_raster_stream", None)
+        object.__setattr__(self, "_exact_tri_ids", None)
+        object.__setattr__(self, "_rounded_tri_ids", None)
+        object.__setattr__(self, "_interp_sources", None)
+        object.__setattr__(self, "_interp_versions", None)
+        object.__setattr__(self, "_interp_validate", None)
+        object.__setattr__(self, "_interp_geometry", None)
+        object.__setattr__(self, "_interp_stream", None)
+        object.__setattr__(self, "_state", "eager")
+        object.__setattr__(self, "_graph_token", None)
+        object.__setattr__(self, "_capture_open", False)
+        object.__setattr__(self, "_capture_geometry", [])
+        object.__setattr__(self, "_capture_versions", {})
+        object.__setattr__(self, "_capture_kernel_key", None)
+        object.__setattr__(self, "_capture_snapshot", ())
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_native"), name)
+
+    def __setattr__(self, name, value):
+        if name == "frozen_geometry":
+            with object.__getattribute__(self, "_lock"):
+                self._assert_operation_allowed_locked(False)
+                setattr(object.__getattribute__(self, "_native"), name, value)
+            return
+        if name.startswith("_"):
+            object.__setattr__(self, name, value)
+            return
+        raise AttributeError(f"{name} is read-only")
+
+    def invalidate(self):
+        with self._lock:
+            self._assert_operation_allowed_locked(False)
+            for stream in self._derived_streams():
+                _synchronize_stream(stream, "plan cache invalidation")
+            object.__getattribute__(self, "_native").invalidate()
+            self._clear_geometry_cache(sync_streams=False)
+
+    def _clear_geometry_cache(self, *, sync_streams: bool):
+        if sync_streams:
+            for stream in self._derived_streams():
+                _synchronize_stream(stream, "derived geometry cache clear")
+        object.__setattr__(self, "_raster_source", None)
+        object.__setattr__(self, "_raster_version", None)
+        object.__setattr__(self, "_raster_stream", None)
+        object.__setattr__(self, "_exact_tri_ids", None)
+        object.__setattr__(self, "_rounded_tri_ids", None)
+        object.__setattr__(self, "_interp_sources", None)
+        object.__setattr__(self, "_interp_versions", None)
+        object.__setattr__(self, "_interp_validate", None)
+        object.__setattr__(self, "_interp_geometry", None)
+        object.__setattr__(self, "_interp_stream", None)
+
+    def _derived_streams(self):
+        streams = []
+        for stream in (self._raster_stream, self._interp_stream):
+            if stream is not None and not any(_same_stream(stream, seen) for seen in streams):
+                streams.append(stream)
+        return streams
+
+    def _assert_operation_allowed_locked(self, capturing: bool):
+        if capturing:
+            if self._state != "capturing" or not self._capture_open:
+                raise RuntimeError(
+                    "TRILINEAR_V04_PLAN_CACHE_CAPTURE_LEASE_REQUIRED: enter claim_for_graph(graph)"
+                    " and lease.capture() before capturing v0.4 operations"
+                )
+        elif self._state != "eager":
+            raise RuntimeError(
+                "TRILINEAR_V04_PLAN_CACHE_GRAPH_OWNED: a live NPUGraph owns this workspace; "
+                "eager use is forbidden until lease.reset()/release()"
+            )
+
+    def _transition_derived_stream_locked(self, attribute: str, current, capturing: bool):
+        previous = getattr(self, attribute)
+        if previous is not None and not _same_stream(previous, current) and not capturing:
+            _synchronize_stream(previous, "derived geometry cross-stream reuse")
+        object.__setattr__(self, attribute, current)
+
+    def _record_capture_tensors_locked(self, tensors):
+        for tensor in tensors:
+            if tensor is None:
+                continue
+            version = _tensor_version(tensor)
+            if version is None:
+                raise RuntimeError(
+                    "TRILINEAR_V04_GRAPH_GEOMETRY_UNVERSIONED: captured geometry tensors "
+                    "must have PyTorch version counters"
+                )
+            key = id(tensor)
+            prior = self._capture_versions.get(key)
+            if prior is not None and prior != version:
+                raise RuntimeError(
+                    "TRILINEAR_V04_GRAPH_GEOMETRY_CHANGED_DURING_CAPTURE"
+                )
+            if prior is None:
+                self._capture_versions[key] = version
+                self._capture_geometry.append((tensor, version))
+
+    def _enter_operation(self, capturing: bool, sources=(), kernel_tensors=None):
+        with self._lock:
+            self._assert_operation_allowed_locked(capturing)
+            if not capturing:
+                return
+            self._record_capture_tensors_locked(sources)
+            if kernel_tensors is not None:
+                self._record_capture_tensors_locked(kernel_tensors)
+                key = tuple((id(t), _tensor_version(t)) for t in kernel_tensors if t is not None)
+                if self._capture_kernel_key is None:
+                    object.__setattr__(self, "_capture_kernel_key", key)
+                elif self._capture_kernel_key != key:
+                    raise RuntimeError(
+                        "TRILINEAR_V04_PLAN_CACHE_MULTIPLE_GEOMETRIES: one cache/workspace "
+                        "can capture only one geometry binding per graph"
+                    )
+
+    def _active_capture_token(self) -> int:
+        with self._lock:
+            self._assert_operation_allowed_locked(True)
+            return int(self._graph_token)
+
+    def claim_for_graph(self, graph):
+        if not callable(getattr(graph, "replay", None)) or not callable(getattr(graph, "reset", None)):
+            raise ValueError("graph must provide callable replay() and reset()")
+        with self._lock:
+            if self._state != "eager":
+                raise RuntimeError(
+                    "TRILINEAR_V04_PLAN_CACHE_GRAPH_OWNED: cache already belongs to a graph lease"
+                )
+            token = next(_GRAPH_LEASE_IDS)
+            object.__setattr__(self, "_state", "claimed")
+            object.__setattr__(self, "_graph_token", token)
+            object.__setattr__(self, "_capture_open", False)
+            object.__setattr__(self, "_capture_geometry", [])
+            object.__setattr__(self, "_capture_versions", {})
+            object.__setattr__(self, "_capture_kernel_key", None)
+            object.__setattr__(self, "_capture_snapshot", ())
+            return PlanCacheGraphLease(self, graph, token)
+
+    def _begin_graph_capture(self, token: int):
+        with self._lock:
+            if self._state != "claimed" or self._graph_token != token or self._capture_open:
+                raise RuntimeError("TRILINEAR_V04_GRAPH_INVALID_STATE: cannot begin capture")
+            try:
+                for stream in self._derived_streams():
+                    _synchronize_stream(stream, "graph capture precondition")
+                self._native.prepare_graph_capture(token)
+            except Exception:
+                object.__setattr__(self, "_state", "eager")
+                object.__setattr__(self, "_graph_token", None)
+                raise
+            object.__setattr__(self, "_capture_geometry", [])
+            object.__setattr__(self, "_capture_versions", {})
+            object.__setattr__(self, "_capture_kernel_key", None)
+            object.__setattr__(self, "_capture_snapshot", ())
+            object.__setattr__(self, "_capture_open", True)
+            object.__setattr__(self, "_state", "capturing")
+
+    def _finish_graph_capture(self, token: int):
+        with self._lock:
+            if self._state != "capturing" or self._graph_token != token or not self._capture_open:
+                raise RuntimeError("TRILINEAR_V04_GRAPH_INVALID_STATE: cannot finish capture")
+            object.__setattr__(self, "_capture_snapshot", tuple(self._capture_geometry))
+            object.__setattr__(self, "_capture_open", False)
+            object.__setattr__(self, "_state", "captured")
+
+    def _verify_graph_replay(self, token: int):
+        with self._lock:
+            if (self._state != "captured" or self._graph_token != token or self._capture_open
+                    or not bool(getattr(self._native, "graph_owned", False))):
+                raise RuntimeError(
+                    "TRILINEAR_V04_GRAPH_INVALID_STATE: captured graph lease is not active"
+                )
+            for tensor, version in self._capture_snapshot:
+                if _tensor_version(tensor) != version:
+                    raise RuntimeError(
+                        "TRILINEAR_V04_GRAPH_GEOMETRY_CHANGED: geometry tensor changed after capture; "
+                        "host checks do not run on replay, so recapture with a new cache is required"
+                    )
+
+    def _release_graph(self, token: int):
+        with self._lock:
+            if self._graph_token != token or self._state not in ("claimed", "capturing", "captured"):
+                raise RuntimeError("TRILINEAR_V04_GRAPH_INVALID_STATE: cannot release graph lease")
+            object.__setattr__(self, "_state", "eager")
+            object.__setattr__(self, "_graph_token", None)
+            object.__setattr__(self, "_capture_open", False)
+            object.__setattr__(self, "_capture_geometry", [])
+            object.__setattr__(self, "_capture_versions", {})
+            object.__setattr__(self, "_capture_kernel_key", None)
+            object.__setattr__(self, "_capture_snapshot", ())
+            self._clear_geometry_cache(sync_streams=False)
+
+    def _tri_ids_for_raster(self, rast, *, rounded: bool, capturing: bool = False):
+        with self._lock:
+            self._assert_operation_allowed_locked(capturing)
+            version = _tensor_version(rast)
+            if version is None:
+                if capturing:
+                    raise RuntimeError(
+                        "TRILINEAR_V04_GRAPH_GEOMETRY_UNVERSIONED: raster has no version counter"
+                    )
+                return _tri_ids_from_raster(rast, rounded=rounded)
+            current = _current_npu_stream()
+            if self._raster_source is rast and self._raster_version == version:
+                key = "_rounded_tri_ids" if rounded else "_exact_tri_ids"
+                cached = object.__getattribute__(self, key)
+                if cached is not None:
+                    self._transition_derived_stream_locked("_raster_stream", current, capturing)
+                    if capturing:
+                        self._record_capture_tensors_locked((rast, cached))
+                    return cached
+            else:
+                self._transition_derived_stream_locked("_raster_stream", current, capturing)
+                object.__setattr__(self, "_raster_source", rast)
+                object.__setattr__(self, "_raster_version", version)
+                object.__setattr__(self, "_exact_tri_ids", None)
+                object.__setattr__(self, "_rounded_tri_ids", None)
+            self._transition_derived_stream_locked("_raster_stream", current, capturing)
+            ids = _tri_ids_from_raster(rast, rounded=rounded)
+            object.__setattr__(self, "_rounded_tri_ids" if rounded else "_exact_tri_ids", ids)
+            if capturing:
+                self._record_capture_tensors_locked((rast, ids))
+            return ids
+
+    def _interpolated_geometry(
+        self, vertex_uv, rast, tri, *, validate_indices: bool, capturing: bool = False
+    ):
+        with self._lock:
+            self._assert_operation_allowed_locked(capturing)
+            current = _current_npu_stream()
+            versions = (_tensor_version(vertex_uv), _tensor_version(rast), _tensor_version(tri))
+            sources = (vertex_uv, rast, tri)
+            if (None not in versions and self._interp_sources is not None and
+                    all(old is new for old, new in zip(self._interp_sources, sources)) and
+                    self._interp_versions == versions and self._interp_validate == bool(validate_indices)):
+                self._transition_derived_stream_locked("_interp_stream", current, capturing)
+                if capturing:
+                    self._record_capture_tensors_locked((*sources, *self._interp_geometry))
+                return self._interp_geometry
+            self._transition_derived_stream_locked("_interp_stream", current, capturing)
+            object.__setattr__(self, "_interp_sources", None)
+            object.__setattr__(self, "_interp_versions", None)
+            object.__setattr__(self, "_interp_validate", None)
+            object.__setattr__(self, "_interp_geometry", None)
+            with torch.no_grad() if hasattr(torch, "no_grad") else nullcontext():
+                tri_idx = tri.long().contiguous()
+                if not validate_indices:
+                    tri_idx = tri_idx.clamp(0, vertex_uv.shape[0] - 1)
+                raw_ids = rast[3].to(torch.int32).contiguous()
+                in_range = (raw_ids > 0) & (raw_ids <= int(tri_idx.shape[0]))
+                ids = torch.where(in_range, raw_ids, torch.zeros_like(raw_ids)).contiguous()
+                packed = vertex_uv[tri_idx].contiguous()
+                index = (ids.long() - 1).clamp_min(0).clamp_max(int(tri_idx.shape[0]) - 1)
+                corners = packed[index]
+                weights = torch.stack((rast[0], rast[1], 1 - (rast[0] + rast[1])), dim=1)
+                uv = (weights.unsqueeze(2) * corners).sum(dim=1).T.contiguous()
+            imported = (tri_idx, ids, uv)
+            if None not in versions:
+                object.__setattr__(self, "_interp_sources", sources)
+                object.__setattr__(self, "_interp_versions", versions)
+                object.__setattr__(self, "_interp_validate", bool(validate_indices))
+                object.__setattr__(self, "_interp_geometry", imported)
+            if capturing:
+                self._record_capture_tensors_locked((*sources, *imported))
+            return imported
+
+
+def _native_plan_cache(plan_cache):
+    if isinstance(plan_cache, TrilinearV04PlanCache):
+        return object.__getattribute__(plan_cache, "_native")
+    return plan_cache
+
+
+def _prepare_plan_cache(plan_cache, capturing: bool):
+    if plan_cache is None:
+        if capturing:
+            raise RuntimeError(
+                "TRILINEAR_V04_PLAN_CACHE_REQUIRED_FOR_CAPTURE: pass an explicit "
+                "TrilinearV04PlanCache and use claim_for_graph(graph) before capture"
+            )
+        return
+    if isinstance(plan_cache, TrilinearV04PlanCache):
+        plan_cache._enter_operation(capturing)
+        return
+    if capturing:
+        raise RuntimeError(
+            "TRILINEAR_V04_PLAN_CACHE_CAPTURE_LEASE_REQUIRED: capture requires the public "
+            "TrilinearV04PlanCache wrapper owned by a graph lease"
+        )
 
 
 def _load_extension(required: str):
@@ -191,6 +707,33 @@ def _validate_sampling_inputs(
     return h, w, n, mode, bdim
 
 
+def create_trilinear_plan_cache(
+    base_shape: Tuple[int, int],
+    sample_count: int,
+    device: Union[torch.device, str] = "npu:0",
+    *,
+    boundary_mode: Union[str, int] = "wrap",
+    coarse_budget_bytes: int = 81920,
+    frozen_geometry: bool = False,
+):
+    """Allocate a static NPU TrilinearV04PlanCache handle for Temporal Plan Reuse."""
+    h, w = _validate_base_shape(base_shape)
+    if type(sample_count) is not int or sample_count < 0:
+        raise ValueError("sample_count must be a non-negative integer")
+    mode = _validate_boundary(boundary_mode)
+    budget = _validate_coarse_budget(coarse_budget_bytes)
+    dev = torch.device(device) if not isinstance(device, torch.device) else device
+    if dev.type != "npu":
+        raise MipmapUnavailableError(
+            "MIPMAP_NPU_UNAVAILABLE: plan_cache requires an NPU device; no CPU fallback"
+        )
+    _C = _load_extension("create_trilinear_v04_plan_cache")
+    native = _C.create_trilinear_v04_plan_cache(
+        h, w, sample_count, dev, mode, budget, bool(frozen_geometry)
+    )
+    return TrilinearV04PlanCache(native)
+
+
 def trilinear_forward(
     pyramid: torch.Tensor,
     base_shape: Tuple[int, int],
@@ -201,11 +744,50 @@ def trilinear_forward(
     uv_da: Optional[torch.Tensor] = None,
     boundary_mode: Union[str, int] = "wrap",
     block_dim: int = 32,
+    backend: Optional[str] = None,
+    plan_cache=None,
+    frozen_geometry: bool = False,
+    coarse_budget_bytes: int = 81920,
 ) -> torch.Tensor:
     """Trilinear forward sampling over a packed mipmap pyramid on the NPU."""
     h, w, _, mode, bdim = _validate_sampling_inputs(
         pyramid, base_shape, uv, tri_id, lod, uv_da, boundary_mode, block_dim
     )
+    selected = _validate_trilinear_backend(backend)
+    if selected == "v04":
+        capturing = _is_current_stream_capturing()
+        _prepare_plan_cache(plan_cache, capturing)
+        budget = _validate_coarse_budget(coarse_budget_bytes)
+        _C = _load_extension("trilinear_v04_forward")
+        uv_c = uv.contiguous()
+        tri_c = tri_id.contiguous()
+        lod_c = None if lod is None else lod.contiguous()
+        uv_da_c = None if uv_da is None else uv_da.contiguous()
+        capture_lease = 0
+        if isinstance(plan_cache, TrilinearV04PlanCache):
+            plan_cache._enter_operation(
+                capturing,
+                sources=(uv, tri_id, lod, uv_da, uv_c, tri_c, lod_c, uv_da_c),
+                kernel_tensors=(uv_c, tri_c, lod_c, uv_da_c),
+            )
+            if capturing:
+                capture_lease = plan_cache._active_capture_token()
+        out, _ = _C.trilinear_v04_forward(
+            pyramid.contiguous(),
+            h,
+            w,
+            uv_c,
+            tri_c,
+            lod_c,
+            uv_da_c,
+            mode,
+            bdim,
+            _native_plan_cache(plan_cache),
+            bool(frozen_geometry),
+            budget,
+            capture_lease,
+        )
+        return out
     _C = _load_extension("trilinear_forward")
     return _C.trilinear_forward(
         pyramid.contiguous(),
@@ -232,6 +814,10 @@ def trilinear_backward(
     boundary_mode: Union[str, int] = "wrap",
     with_lod: bool = True,
     block_dim: int = 32,
+    backend: Optional[str] = None,
+    plan_cache=None,
+    coarse_budget_bytes: int = 81920,
+    use_pregather_go: bool = False,
 ):
     """Deterministic atomic-free trilinear backward over a packed mipmap pyramid on the NPU.
 
@@ -243,6 +829,42 @@ def trilinear_backward(
     _check_npu_fp32_tensor(grad_out, "grad_out")
     if grad_out.dim() != 2 or tuple(grad_out.shape) != (3, n):
         raise ValueError("grad_out must have shape [3, N]")
+    selected = _validate_trilinear_backend(backend)
+    if selected == "v04":
+        capturing = _is_current_stream_capturing()
+        _prepare_plan_cache(plan_cache, capturing)
+        budget = _validate_coarse_budget(coarse_budget_bytes)
+        _C = _load_extension("trilinear_v04_backward")
+        uv_c = uv.contiguous()
+        tri_c = tri_id.contiguous()
+        lod_c = None if lod is None else lod.contiguous()
+        uv_da_c = None if uv_da is None else uv_da.contiguous()
+        capture_lease = 0
+        if isinstance(plan_cache, TrilinearV04PlanCache):
+            plan_cache._enter_operation(
+                capturing,
+                sources=(uv, tri_id, lod, uv_da, uv_c, tri_c, lod_c, uv_da_c),
+                kernel_tensors=(uv_c, tri_c, lod_c, uv_da_c),
+            )
+            if capturing:
+                capture_lease = plan_cache._active_capture_token()
+        return _C.trilinear_v04_backward(
+            pyramid.contiguous(),
+            h,
+            w,
+            uv_c,
+            tri_c,
+            grad_out.contiguous(),
+            lod_c,
+            uv_da_c,
+            mode,
+            bool(with_lod),
+            bdim,
+            _native_plan_cache(plan_cache),
+            budget,
+            bool(use_pregather_go),
+            capture_lease,
+        )
     _C = _load_extension("trilinear_backward")
     return _C.trilinear_backward(
         pyramid.contiguous(),
@@ -270,31 +892,77 @@ class _TrilinearTextureFn(torch.autograd.Function):
         uv_da: Optional[torch.Tensor],
         boundary_mode: int,
         block_dim: int,
+        backend: str,
+        plan_cache,
+        frozen_geometry: bool,
+        coarse_budget_bytes: int,
     ) -> torch.Tensor:
         h, w = int(tex_soa.shape[1]), int(tex_soa.shape[2])
+        capturing = _is_current_stream_capturing() if backend == "v04" else False
+        if backend == "v04":
+            _prepare_plan_cache(plan_cache, capturing)
         pyramid = build_mipmap_pyramid(tex_soa, block_dim=block_dim)
-        out = trilinear_forward(
-            pyramid,
-            (h, w),
-            uv_soa,
-            tri_id,
-            lod=lod,
-            uv_da=uv_da,
-            boundary_mode=boundary_mode,
-            block_dim=block_dim,
-        )
+        uv_c = uv_soa.contiguous()
+        tri_c = tri_id.contiguous()
+        lod_c = lod.contiguous() if lod is not None else None
+        uv_da_c = uv_da.contiguous() if uv_da is not None else None
+        if backend == "v04":
+            _C = _load_extension("trilinear_v04_forward")
+            capture_lease = 0
+            if isinstance(plan_cache, TrilinearV04PlanCache):
+                plan_cache._enter_operation(
+                    capturing,
+                    sources=(uv_soa, tri_id, lod, uv_da, uv_c, tri_c, lod_c, uv_da_c),
+                    kernel_tensors=(uv_c, tri_c, lod_c, uv_da_c),
+                )
+                if capturing:
+                    capture_lease = plan_cache._active_capture_token()
+            out, active_cache = _C.trilinear_v04_forward(
+                pyramid.contiguous(),
+                h,
+                w,
+                uv_c,
+                tri_c,
+                lod_c,
+                uv_da_c,
+                boundary_mode,
+                block_dim,
+                _native_plan_cache(plan_cache),
+                bool(frozen_geometry),
+                coarse_budget_bytes,
+                capture_lease,
+            )
+            ctx.plan_cache = (
+                plan_cache if isinstance(plan_cache, TrilinearV04PlanCache)
+                else TrilinearV04PlanCache(active_cache)
+            )
+        else:
+            out = trilinear_forward(
+                pyramid,
+                (h, w),
+                uv_c,
+                tri_c,
+                lod=lod_c,
+                uv_da=uv_da_c,
+                boundary_mode=boundary_mode,
+                block_dim=block_dim,
+                backend="v03",
+            )
+            ctx.plan_cache = None
         ctx.save_for_backward(
             pyramid,
-            uv_soa.contiguous(),
-            tri_id.contiguous(),
-            lod.contiguous() if lod is not None else pyramid.new_empty(0),
-            uv_da.contiguous() if uv_da is not None else pyramid.new_empty(0),
+            uv_c,
+            tri_c,
+            lod_c if lod_c is not None else pyramid.new_empty(0),
+            uv_da_c if uv_da_c is not None else pyramid.new_empty(0),
         )
         ctx.has_lod = lod is not None
         ctx.has_uv_da = uv_da is not None
         ctx.base_shape = (h, w)
         ctx.boundary_mode = boundary_mode
         ctx.block_dim = block_dim
+        ctx.backend = backend
+        ctx.coarse_budget_bytes = coarse_budget_bytes
         return out
 
     @staticmethod
@@ -313,9 +981,12 @@ class _TrilinearTextureFn(torch.autograd.Function):
             boundary_mode=ctx.boundary_mode,
             with_lod=ctx.has_lod,
             block_dim=ctx.block_dim,
+            backend=ctx.backend,
+            plan_cache=ctx.plan_cache,
+            coarse_budget_bytes=ctx.coarse_budget_bytes,
         )
         d_tex = pullback_mipmap_pyramid(d_levels, ctx.base_shape, block_dim=ctx.block_dim)
-        return d_tex, d_uv, None, d_lod, d_uv_da, None, None
+        return d_tex, d_uv, None, d_lod, d_uv_da, None, None, None, None, None, None
 
 
 def trilinear_texture(
@@ -327,6 +998,10 @@ def trilinear_texture(
     uv_da: Optional[torch.Tensor] = None,
     boundary_mode: Union[str, int] = "wrap",
     block_dim: int = 32,
+    backend: Optional[str] = None,
+    plan_cache=None,
+    frozen_geometry: bool = False,
+    coarse_budget_bytes: int = 81920,
 ) -> torch.Tensor:
     """End-to-end differentiable trilinear mipmap sampling over planar SoA [3, H, W] on NPU."""
     _check_npu_fp32_tensor(tex_soa, "tex_soa")
@@ -337,12 +1012,20 @@ def trilinear_texture(
         raise ValueError("rast_soa must have shape [4, N]")
     mode = _validate_boundary(boundary_mode)
     bdim = _validate_block_dim(block_dim)
+    selected = _validate_trilinear_backend(backend)
+    budget = _validate_coarse_budget(coarse_budget_bytes)
     _check_npu_fp32_tensor(uv_soa, "uv_soa")
     if uv_soa.shape != (2, rast_soa.shape[1]):
         raise ValueError("uv_soa must match raster length [2, N]")
     if any(t.device != tex_soa.device for t in (rast_soa, uv_soa)):
         raise ValueError("Expected inputs on the same NPU")
-    tri_id = (rast_soa[3] + 0.5).to(torch.int32).contiguous()
+    capturing = _is_current_stream_capturing() if selected == "v04" else False
+    if selected == "v04":
+        _prepare_plan_cache(plan_cache, capturing)
+    if isinstance(plan_cache, TrilinearV04PlanCache):
+        tri_id = plan_cache._tri_ids_for_raster(rast_soa, rounded=True, capturing=capturing)
+    else:
+        tri_id = (rast_soa[3] + 0.5).to(torch.int32).contiguous()
     return _TrilinearTextureFn.apply(
         tex_soa.contiguous(),
         uv_soa.contiguous(),
@@ -351,6 +1034,10 @@ def trilinear_texture(
         uv_da,
         mode,
         bdim,
+        selected,
+        plan_cache,
+        bool(frozen_geometry),
+        budget,
     )
 
 
@@ -374,7 +1061,8 @@ class _FusedTexture(torch.autograd.Function):
         uv = (weights.unsqueeze(2) * corners).sum(dim=1).T.contiguous()
         levels, duv, dlod, _ = trilinear_backward(
             pyramid, ctx.shape, uv, ids, grad.contiguous(), lod=lod,
-            boundary_mode=ctx.mode, block_dim=ctx.blocks, with_lod=lod.requires_grad)
+            boundary_mode=ctx.mode, block_dim=ctx.blocks, with_lod=lod.requires_grad,
+            backend="v03")
         dtex = pullback_mipmap_pyramid(levels, ctx.shape, ctx.blocks)
         dpacked = torch.zeros_like(packed)
         dpacked.index_add_(0, index, weights.unsqueeze(2) * duv.T.unsqueeze(1))
@@ -382,10 +1070,140 @@ class _FusedTexture(torch.autograd.Function):
         return dtex, dpacked, dbary, None, dlod, None, None
 
 
+class _FusedTextureV04(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        tex,
+        vertex_uv,
+        tri_idx,
+        bary,
+        ids,
+        lod,
+        uv,
+        mode,
+        blocks,
+        plan_cache,
+        frozen_geometry,
+        coarse_budget_bytes,
+    ):
+        h, w = int(tex.shape[1]), int(tex.shape[2])
+        capturing = _is_current_stream_capturing()
+        _prepare_plan_cache(plan_cache, capturing)
+        pyramid = build_mipmap_pyramid(tex, blocks)
+        _C = _load_extension("trilinear_v04_forward")
+        capture_lease = 0
+        if isinstance(plan_cache, TrilinearV04PlanCache):
+            plan_cache._enter_operation(
+                capturing,
+                sources=(vertex_uv, tri_idx, bary, ids, uv, lod),
+                kernel_tensors=(uv, ids, lod),
+            )
+            if capturing:
+                capture_lease = plan_cache._active_capture_token()
+        out, active_cache = _C.trilinear_v04_forward(
+            pyramid.contiguous(),
+            h,
+            w,
+            uv.contiguous(),
+            ids.contiguous(),
+            lod.contiguous(),
+            None,
+            mode,
+            blocks,
+            _native_plan_cache(plan_cache),
+            bool(frozen_geometry),
+            coarse_budget_bytes,
+            capture_lease,
+        )
+        ctx.plan_cache = (
+            plan_cache if isinstance(plan_cache, TrilinearV04PlanCache)
+            else TrilinearV04PlanCache(active_cache)
+        )
+        ctx.save_for_backward(pyramid, vertex_uv, tri_idx, bary, ids, lod, uv)
+        ctx.shape = (h, w)
+        ctx.mode = mode
+        ctx.blocks = blocks
+        ctx.with_lod = bool(lod.requires_grad)
+        ctx.coarse_budget_bytes = coarse_budget_bytes
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        pyramid, vertex_uv, tri_idx, bary, ids, lod, uv = ctx.saved_tensors
+        capturing = _is_current_stream_capturing()
+        _prepare_plan_cache(ctx.plan_cache, capturing)
+        if isinstance(ctx.plan_cache, TrilinearV04PlanCache):
+            ctx.plan_cache._enter_operation(
+                capturing,
+                sources=(vertex_uv, tri_idx, bary, ids, uv, lod),
+                kernel_tensors=(uv, ids, lod),
+            )
+        levels, duv, dlod, _ = trilinear_backward(
+            pyramid,
+            ctx.shape,
+            uv,
+            ids,
+            grad.contiguous(),
+            lod=lod,
+            boundary_mode=ctx.mode,
+            with_lod=ctx.with_lod,
+            block_dim=ctx.blocks,
+            backend="v04",
+            plan_cache=ctx.plan_cache,
+            coarse_budget_bytes=ctx.coarse_budget_bytes,
+        )
+        dtex = pullback_mipmap_pyramid(levels, ctx.shape, ctx.blocks)
+
+        index = (ids.long() - 1).clamp_min(0)
+        packed = vertex_uv[tri_idx].contiguous()
+        corners = packed[index]
+        a, b = bary
+        weights = torch.stack((a, b, 1 - (a + b)), dim=1)
+        dpacked = torch.zeros_like(packed)
+        dpacked.index_add_(0, index, weights.unsqueeze(2) * duv.T.unsqueeze(1))
+        dbary = ((corners[:, :2] - corners[:, 2:]) * duv.T.unsqueeze(1)).sum(dim=2).T
+        g_vertex_uv = torch.zeros_like(vertex_uv)
+        for k in range(3):
+            g_vertex_uv.index_add_(0, tri_idx[:, k], dpacked[:, k, :])
+        return (
+            dtex,
+            g_vertex_uv,
+            None,
+            dbary,
+            None,
+            dlod,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 def interpolate_trilinear(
-    tex, vertex_uv, rast, tri, *, lod, boundary_mode="wrap", block_dim=32, validate_indices=False
+    tex,
+    vertex_uv,
+    rast,
+    tri,
+    *,
+    lod,
+    boundary_mode="wrap",
+    block_dim=32,
+    validate_indices=False,
+    backend=None,
+    plan_cache=None,
+    frozen_geometry=False,
+    coarse_budget_bytes=81920,
 ):
-    """Fuse barycentric interpolation and explicit-LOD sampling. Raster IDs are one-based."""
+    """Fuse barycentric interpolation and explicit-LOD sampling. Raster IDs are one-based.
+
+    ``backend="v03"`` selects the original fused kernel. ``backend="v04"``
+    evaluates the same barycentric UV mapping and passes it to the v04
+    trilinear engine, including its optional versioned plan cache. The global
+    default remains v03.
+    """
     for name, t in (("tex", tex), ("vertex_uv", vertex_uv), ("rast", rast), ("lod", lod)):
         _check_npu_fp32_tensor(t, name)
         if t.device != tex.device:
@@ -397,15 +1215,60 @@ def interpolate_trilinear(
     if (not isinstance(tri, torch.Tensor) or tri.device != tex.device or tri.dtype not in
             (torch.int32, torch.int64) or tri.ndim != 2 or tri.shape[1] != 3 or not tri.shape[0]):
         raise ValueError("Expected nonempty NPU integer triangles [T,3]")
+    selected = _validate_trilinear_backend(backend)
     ids = rast[3]
     if validate_indices:
         if ((tri < 0) | (tri >= vertex_uv.shape[0])).any().item():
             raise ValueError("Triangle vertex index out of bounds")
         if ((ids < 0) | (ids > tri.shape[0]) | (ids != ids.round())).any().item():
             raise ValueError("Raster IDs must be integers in [0,T]")
+    mode = _validate_boundary(boundary_mode)
+    blocks = _validate_block_dim(block_dim)
+    if selected == "v04":
+        budget = _validate_coarse_budget(coarse_budget_bytes)
+        capturing = _is_current_stream_capturing()
+        _prepare_plan_cache(plan_cache, capturing)
+        if isinstance(plan_cache, TrilinearV04PlanCache):
+            tri_idx, tri_ids, uv = plan_cache._interpolated_geometry(
+                vertex_uv, rast, tri, validate_indices=bool(validate_indices), capturing=capturing
+            )
+        else:
+            with torch.no_grad() if hasattr(torch, "no_grad") else nullcontext():
+                tri_idx = tri.long().contiguous()
+                if not validate_indices:
+                    tri_idx = tri_idx.clamp(0, vertex_uv.shape[0] - 1)
+                raw_ids = rast[3].to(torch.int32).contiguous()
+                in_range = (raw_ids > 0) & (raw_ids <= int(tri_idx.shape[0]))
+                tri_ids = torch.where(in_range, raw_ids, torch.zeros_like(raw_ids)).contiguous()
+                packed = vertex_uv[tri_idx].contiguous()
+                index = (tri_ids.long() - 1).clamp_min(0).clamp_max(int(tri_idx.shape[0]) - 1)
+                corners = packed[index]
+                weights = torch.stack((rast[0], rast[1], 1 - (rast[0] + rast[1])), dim=1)
+                uv = (weights.unsqueeze(2) * corners).sum(dim=1).T.contiguous()
+        return _FusedTextureV04.apply(
+            tex.contiguous(),
+            vertex_uv.contiguous(),
+            tri_idx,
+            rast[:2].contiguous(),
+            tri_ids,
+            lod.contiguous(),
+            uv,
+            mode,
+            blocks,
+            plan_cache,
+            bool(frozen_geometry),
+            budget,
+        )
+
     tri_idx = tri.long()
     if not validate_indices:
         tri_idx = tri_idx.clamp(0, vertex_uv.shape[0] - 1)
-    return _FusedTexture.apply(tex.contiguous(), vertex_uv[tri_idx].contiguous(),
-                               rast[:2].contiguous(), ids.int().contiguous(), lod.contiguous(),
-                               _validate_boundary(boundary_mode), _validate_block_dim(block_dim))
+    return _FusedTexture.apply(
+        tex.contiguous(),
+        vertex_uv[tri_idx].contiguous(),
+        rast[:2].contiguous(),
+        ids.int().contiguous(),
+        lod.contiguous(),
+        mode,
+        blocks,
+    )

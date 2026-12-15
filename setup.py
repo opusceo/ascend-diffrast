@@ -18,8 +18,23 @@ class CMakeBuildExt(build_ext):
         build_dir = src_dir / "build_py"
         build_dir.mkdir(parents=True, exist_ok=True)
 
-        cann_path = os.environ.get("ASCEND_HOME_PATH", "/home/developer/Ascend/cann-9.0.0")
+        cann_path = os.environ.get("ASCEND_HOME_PATH")
+        if not cann_path:
+            for candidate in (
+                "/usr/local/Ascend/ascend-toolkit/latest",
+                "/home/developer/Ascend/cann-9.0.0",
+            ):
+                if Path(candidate).exists():
+                    cann_path = candidate
+                    break
+        if not cann_path or not Path(cann_path).exists():
+            raise RuntimeError(
+                "ASCEND_HOME_PATH is not set and no CANN toolkit was found. "
+                "Please run: source /path/to/cann-9.0.0/set_env.sh"
+            )
+
         soc_version = os.environ.get("SOC_VERSION", "Ascend910_9362")
+        jobs = os.environ.get("MAX_JOBS") or os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL") or "8"
 
         cmake_args = [
             "cmake",
@@ -33,7 +48,7 @@ class CMakeBuildExt(build_ext):
         ]
         subprocess.check_call(cmake_args, cwd=str(build_dir))
         subprocess.check_call(
-            ["cmake", "--build", ".", "--target", "_ascend_diffrast_c", "-j8"],
+            ["cmake", "--build", ".", "--target", "_ascend_diffrast_c", f"-j{jobs}"],
             cwd=str(build_dir),
         )
         # Copy built .so to setuptools' expected build_lib path for PEP 660 editable installs
@@ -46,8 +61,8 @@ class CMakeBuildExt(build_ext):
 
 setup(
     name="ascend_diffrast",
-    version="0.3.0",
-    description="Pure Ascend C AI Vector SIMD differentiable rasterization for Ascend 910C + torch_npu",
+    version="0.4.0",
+    description="Pure Ascend C AI Vector SIMD differentiable rasterization and trilinear mipmap engine for Ascend 910C + torch_npu",
     package_dir={"": "python"},
     packages=find_packages(where="python"),
     ext_modules=[Extension("ascend_diffrast._ascend_diffrast_c", sources=[])],

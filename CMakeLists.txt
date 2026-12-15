@@ -30,6 +30,9 @@ ascendc_library(rasterize_kernels STATIC
     mipmap_area_backward_kernel.cpp
     trilinear_forward_kernel.cpp
     trilinear_backward_kernel.cpp
+    trilinear_v04_postman_kernel.cpp
+    trilinear_v04_forward_kernel.cpp
+    trilinear_v04_backward_kernel.cpp
 )
 set_target_properties(rasterize_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -67,6 +70,14 @@ add_executable(test_mipmap_plan
 
 add_executable(test_trilinear_plan
     tests/test_trilinear_plan.cpp
+)
+
+add_executable(test_trilinear_v04_plan
+    tests/test_trilinear_v04_plan.cpp
+)
+
+add_executable(test_trilinear_v04_cache_state
+    tests/test_trilinear_v04_cache_state.cpp
 )
 
 if(BUILD_PYTHON_EXT)

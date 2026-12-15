@@ -1,0 +1,54 @@
+name: sdist-and-cpu-checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sdist-smoke:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build "setuptools>=65.5" wheel
+
+      - name: Run sdist packaging smoke check
+        run: python scripts/check_sdist_packaging.py
+
+      - name: Compile-check package, examples, tests and benchmarks
+        run: python -m compileall -q python examples tests benchmarks
+
+      - name: Run offline public API and cache contract tests
+        run: |
+          python tests/check_mipmap_source.py
+          python tests/test_trilinear_v04_offline.py -v
+          python tests/test_ab_bench_offline.py -v
+          python tests/test_bench_safety_offline.py -v
+
+      - name: Run offline C++ CPU planner tests
+        run: |
+          mkdir -p build_ci
+          g++ -O2 -std=c++17 -I. tests/test_mipmap_plan.cpp -o build_ci/test_mipmap_plan
+          g++ -O2 -std=c++17 -I. tests/test_trilinear_plan.cpp -o build_ci/test_trilinear_plan
+          g++ -O2 -std=c++17 -I. tests/test_trilinear_v04_plan.cpp -o build_ci/test_trilinear_v04_plan
+          g++ -O2 -std=c++17 -I. tests/test_trilinear_v04_cache_state.cpp -o build_ci/test_trilinear_v04_cache_state
+          ./build_ci/test_mipmap_plan
+          ./build_ci/test_trilinear_plan
+          ./build_ci/test_trilinear_v04_plan
+          ./build_ci/test_trilinear_v04_cache_state
