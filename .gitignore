@@ -15,3 +15,18 @@ PROF_*/
 *_msprof_run.json
 diffrast_bench
 cpu_oracle_test
+
+# Python environments and tooling
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets and editor/OS files
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+*.log

@@ -1,5 +1,7 @@
 # ascend-diffrast
 
+[![CI](https://github.com/opusceo/ascend-diffrast/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/opusceo/ascend-diffrast/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/opusceo/ascend-diffrast)](https://github.com/opusceo/ascend-diffrast/releases/latest) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![AtomGit mirror](https://img.shields.io/badge/mirror-AtomGit-c71d23)](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast)
+
 ![ascend-diffrast 3D opt_pos demo](assets/opt_pos_demo.gif)
 
 **[English](README.md) | [中文](README_zh.md)** · [`CHANGELOG.md`](CHANGELOG.md) · [`nvdiffrast` 迁移指南 (ZH)](docs/MIGRATION_NVDIFFRAST_zh.md) · [Migration (EN)](docs/MIGRATION_NVDIFFRAST.md)
