@@ -1,11 +1,11 @@
-"""Multi-View PBR Texture Baking A/B example for ascend-diffrast v0.6.0 on Ascend 910C.
+"""Multi-View PBR Texture Baking A/B example for ascend-diffrast v0.7.0 on Ascend 910C.
 
 Compares:
   - Baseline (init_mode='gray', param_mode='flat', 60 steps)
-  - Modern v0.6.0 (init_mode='adjoint', param_mode='laplacian', pull_push=True, 25 steps)
+  - Modern v0.7.0 (init_mode='adjoint', param_mode='laplacian', pull_push=True, 25 steps)
 
-Supports C=8 PBR_FULL on Golden Robot (ROBOT-AB-01.zip, 70,596 tris) at 2048x2304 or 4096x4608
-with held-out novel-view evaluation, or a procedural sphere fallback when no mesh zip is provided.
+Supports C=8 PBR_FULL on a user-supplied Robot archive at 2048x2304 or 4096x4608
+with held-out novel-view evaluation, or a procedural sphere by default.
 """
 
 import argparse
@@ -139,14 +139,48 @@ def _build_cameras(num_views: int, resolution: int, device: torch.device) -> Cam
 
 
 def _compute_psnr(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> float:
+    if not mask.any().item():
+        raise ValueError("Empty evaluation mask")
     m = mask.unsqueeze(0).expand_as(pred)
     mse = float(torch.nn.functional.mse_loss(pred[m], target[m]).item())
+    if not math.isfinite(mse):
+        raise ValueError("Nonfinite MSE")
     return 10.0 * math.log10(1.0 / max(mse, 1e-12))
 
 
+def _compare_direct(spec, train, novel, target, reference):
+    baker = MultiViewPBRBaker(spec, train.atlas_shape, storage_dtype=train.storage_dtype, loss_type="mse")
+    mask = novel.rast_soa[3] > 0.5
+    for pair, order in enumerate(((False, True), (False, True), (True, False), (False, True))):
+        outputs = []
+        for direct in order:
+            torch.npu.synchronize()
+            torch.npu.reset_peak_memory_stats()
+            start = time.perf_counter()
+            atlas = baker.adjoint_only(train, target) if direct else baker.bake(train, target, steps=0)[0]
+            torch.npu.synchronize()
+            ms = (time.perf_counter() - start) * 1000
+            peak = torch.npu.max_memory_allocated()
+            with torch.no_grad():
+                pred = dr.trilinear_texture(atlas, novel.uv_soa, novel.rast_soa, lod=novel.lod,
+                                            boundary_mode="wrap", backend=novel.backend)
+                psnr = _compute_psnr(pred, reference, mask)
+            if atlas.shape != (spec.channels, *train.atlas_shape) or atlas.dtype != target.dtype:
+                raise RuntimeError("Unexpected atlas contract")
+            print(f"direct_pair={pair} direct={int(direct)} ms={ms:.4f} peak={peak} psnr={psnr:.8f}")
+            outputs.append((atlas.cpu(), psnr))
+            del pred, atlas
+        (a, qa), (b, qb) = outputs
+        error = (a - b).abs().max().item()
+        print(f"delta={error} psnr_delta={abs(qa - qb)}")
+        if not math.isfinite(error):
+            raise RuntimeError("Nonfinite atlas")
+        del outputs, a, b
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="ascend-diffrast v0.6.0 Multi-View PBR Baker A/B benchmark")
-    parser.add_argument("--robot-zip", type=str, required=True)
+    parser = argparse.ArgumentParser(description="ascend-diffrast v0.7.0 Multi-View PBR Baker A/B benchmark")
+    parser.add_argument("--robot-zip", type=str, default="")
     parser.add_argument("--atlas-h", type=int, default=2048)
     parser.add_argument("--atlas-w", type=int, default=2304)
     parser.add_argument("--res", type=int, default=512)
@@ -154,13 +188,29 @@ def main() -> None:
     parser.add_argument("--baseline-steps", type=int, default=60)
     parser.add_argument("--modern-steps", type=int, default=25)
     parser.add_argument("--export-dir", type=str, default="")
+    parser.add_argument("--ablation", action="store_true", help="Compare zero and 25 optimizer updates")
+    parser.add_argument("--scene", choices=["robot", "sphere", "ellipsoid"], default="sphere")
+    parser.add_argument("--storage", choices=["fp32", "bf16", "fp16"], default="fp32")
+    parser.add_argument("--compare-direct", action="store_true")
     args = parser.parse_args()
+    if args.compare_direct:
+        args.ablation = True
+    if args.views < 4:
+        parser.error("At least four views required for disjoint evaluation")
+    if args.scene == "robot" and not os.path.isfile(args.robot_zip):
+        parser.error("--scene robot requires --robot-zip")
 
+    if args.scene == "robot":
+        import hashlib
+        with open(args.robot_zip, "rb") as stream:
+            print("Robot SHA-256", hashlib.file_digest(stream, "sha256").hexdigest())
     import torch_npu  # noqa: F401
 
     device = torch.device("npu:0")
     spec = PBRChannelSpec.PBR_FULL
-    v_pos_np, tri_np, v_rgb_np = _load_mesh(args.robot_zip)
+    v_pos_np, tri_np, v_rgb_np = _load_mesh(args.robot_zip if args.scene == "robot" else "")
+    if args.scene == "ellipsoid":
+        v_pos_np *= np.array([1.0, 0.6, 0.75], dtype=np.float32)
 
     # Simple deterministic planar/spherical UV parameterization per vertex
     v_norm_np = v_pos_np / (np.linalg.norm(v_pos_np, axis=1, keepdims=True) + 1e-8)
@@ -181,10 +231,10 @@ def main() -> None:
     novel_cams = CameraBatch(all_cams.mvp[novel_idx], all_cams.cam_pos[novel_idx], all_cams.resolution)
 
     geom_train = prepare_multiview_geometry(
-        pos_t, tri_t, uv_t, nrm_t, train_cams, (args.atlas_h, args.atlas_w), spec, boundary_mode="wrap"
+        pos_t, tri_t, uv_t, nrm_t, train_cams, (args.atlas_h, args.atlas_w), spec, boundary_mode="wrap", storage_dtype=args.storage
     )
     geom_novel = prepare_multiview_geometry(
-        pos_t, tri_t, uv_t, nrm_t, novel_cams, (args.atlas_h, args.atlas_w), spec, boundary_mode="wrap"
+        pos_t, tri_t, uv_t, nrm_t, novel_cams, (args.atlas_h, args.atlas_w), spec, boundary_mode="wrap", storage_dtype=args.storage
     )
 
     # Build synthetic ground-truth C=8 PBR atlas
@@ -216,28 +266,47 @@ def main() -> None:
         )
     novel_mask = geom_novel.rast_soa[3] > 0.5
 
-    for label, init_mode, param_mode, pull_push, steps in [
+    variants = [
         ("baseline_gray_flat", "gray", "flat", False, args.baseline_steps),
         ("modern_v06_adjoint_laplacian", "adjoint", "laplacian", True, args.modern_steps),
-    ]:
+    ]
+    if args.ablation:
+        variants = [(f"pair_{i // 2}", "adjoint", "laplacian", True, n)
+                    for i, n in enumerate((0, 25, 0, 25, 25, 0, 0, 25))]
+        print("triangles", len(tri_np), "train", train_idx, "novel", novel_idx)
+        if not (geom_train.view_weights.sum().item() > 0):
+            raise ValueError("Empty training weights")
+    if args.compare_direct:
+        _compare_direct(spec, geom_train, geom_novel, target_train, target_novel)
+        return
+    for label, init_mode, param_mode, pull_push, steps in variants:
         baker = MultiViewPBRBaker(
             spec, (args.atlas_h, args.atlas_w),
-            init_mode=init_mode, param_mode=param_mode, pull_push=pull_push, lr=0.05,
+            storage_dtype=args.storage, init_mode=init_mode, param_mode=param_mode, pull_push=pull_push, lr=0.05,
             loss_type="mse" if init_mode == "adjoint" else "l1",
             keep_best=init_mode == "adjoint", cosine_decay=init_mode == "adjoint",
         )
         torch.npu.synchronize()
+        torch.npu.reset_peak_memory_stats()
         t0 = time.perf_counter()
         baked_atlas, stats = baker.bake(geom_train, target_train, steps=steps)
         torch.npu.synchronize()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        peak = torch.npu.max_memory_allocated()
         with torch.no_grad():
+            pred_train = dr.trilinear_texture(
+                baked_atlas, geom_train.uv_soa, geom_train.rast_soa,
+                lod=geom_train.lod, boundary_mode="wrap", backend=geom_train.backend,
+            )
+            train_psnr = _compute_psnr(pred_train, target_train, geom_train.rast_soa[3] > 0.5)
             pred_novel = dr.trilinear_texture(
                 baked_atlas, geom_novel.uv_soa, geom_novel.rast_soa,
                 lod=geom_novel.lod, boundary_mode="wrap", backend=geom_novel.backend,
             )
             novel_psnr = _compute_psnr(pred_novel, target_novel, novel_mask)
             nan_cnt = int(torch.isnan(baked_atlas).sum().item() + torch.isinf(baked_atlas).sum().item())
+        if nan_cnt or not all(math.isfinite(stats[k]) for k in ("loss_start", "loss_end")):
+            raise RuntimeError("Invalid baking result")
         if init_mode == "adjoint":
             # Weighted MSE matches the optimizer objective; novel-view PSNR is separate.
             step0_psnr = -10.0 * math.log10(max(stats["loss_start"], 1e-12))
@@ -248,15 +317,16 @@ def main() -> None:
                   f"step0_train_weighted_psnr={step0_psnr:.2f}dB "
                   f"final_train_weighted_psnr={final_psnr:.2f}dB")
         print(
-            f"[{label}] steps={steps} total_ms={elapsed_ms:.2f} ms/step={elapsed_ms/steps:.2f} "
-            f"novel_psnr={novel_psnr:.2f}dB loss={stats['loss_start']:.5f}->{stats['loss_end']:.5f} nan_inf={nan_cnt}"
+            f"[{label}] steps={steps} total_ms={elapsed_ms:.2f} peak_bytes={peak} train_psnr={train_psnr:.6f} "
+            f"novel_psnr={novel_psnr:.6f}dB loss={stats['loss_start']:.9g}->{stats['loss_end']:.9g} nan_inf={nan_cnt}"
         )
         if args.export_dir and label == "modern_v06_adjoint_laplacian":
             export_pbr_maps(baked_atlas, spec, args.export_dir)
             try:
                 export_glb(v_pos_np, tri_np, vtx_uv_np, baked_atlas, spec, os.path.join(args.export_dir, "baked.glb"))
-            except ImportError:
-                pass
+            except ImportError as exc:
+                print(f"GLB export unavailable: {exc}")
+        del pred_train, pred_novel, baked_atlas
 
 
 if __name__ == "__main__":

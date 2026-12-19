@@ -3,6 +3,7 @@
 //   - Atomic-free split-tile accumulation + deterministic Halo Fold
 //   - Atomic-free Mode B coarse gradient reduction
 #include "kernel_operator.h"
+#include "trilinear_v05_fraction.h"
 
 constexpr int32_t V05_BWD_CORES = 32;
 constexpr int32_t V05_BWD_BATCH = 256;
@@ -61,7 +62,8 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
     int32_t n,
     int32_t max_entries,
     int32_t need_grad_uv,
-    int32_t storage_dtype) {
+    int32_t storage_dtype,
+    int32_t boundary) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= V05_BWD_CORES || channels < 1 || total_tasks <= 0) {
         return;
@@ -220,18 +222,25 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
 
                         const float sx = u_ub.GetValue(k) * static_cast<float>(lw) - 0.5f;
                         const float sy = v_ub.GetValue(k) * static_cast<float>(lh) - 0.5f;
-                        const int32_t ix = v05_bwd_floor_f32(sx);
-                        const int32_t iy = v05_bwd_floor_f32(sy);
-                        const float fx = sx - static_cast<float>(ix);
-                        const float fy = sy - static_cast<float>(iy);
-                        int32_t lx = ix - x_base;
-                        int32_t ly = iy - y_base;
+                        const int32_t ix = v05_base(u_ub.GetValue(k), lw, sx);
+                        const int32_t iy = v05_base(v_ub.GetValue(k), lh, sy);
+                        const float fx = v05_fraction(u_ub.GetValue(k), lw, ix, sx);
+                        const float fy = v05_fraction(v_ub.GetValue(k), lh, iy, sy);
+                        const float left_x = v05_complement(u_ub.GetValue(k), lw, ix, sx, fx);
+                        const float left_y = v05_complement(v_ub.GetValue(k), lh, iy, sy, fy);
+                        const int32_t mx0 = v05_bwd_map_idx(ix, lw, boundary);
+                        const int32_t my0 = v05_bwd_map_idx(iy, lh, boundary);
+                        const bool same_x = boundary != 0 && mx0 == v05_bwd_map_idx(ix + 1, lw, boundary);
+                        const bool same_y = boundary != 0 && my0 == v05_bwd_map_idx(iy + 1, lh, boundary);
+                        int32_t lx = mx0 - x_base;
+                        int32_t ly = my0 - y_base;
                         if (lx < 0) lx = 0; else if (lx >= V05_BWD_TILE_INTERIOR) lx = V05_BWD_TILE_INTERIOR - 1;
                         if (ly < 0) ly = 0; else if (ly >= V05_BWD_TILE_INTERIOR) ly = V05_BWD_TILE_INTERIOR - 1;
-                        i00_ub.SetValue(k, ly * V05_BWD_TILE_HALO + lx);
-                        w00_ub.SetValue(k, (1.0f - fx) * (1.0f - fy));
-                        w10_ub.SetValue(k, fx * (1.0f - fy));
-                        w01_ub.SetValue(k, (1.0f - fx) * fy);
+                        // Tile offsets are below 2048; encode coincident clamp neighbors above them.
+                        i00_ub.SetValue(k, ly * V05_BWD_TILE_HALO + lx + (same_x ? 2048 : 0) + (same_y ? 4096 : 0));
+                        w00_ub.SetValue(k, left_x * left_y);
+                        w10_ub.SetValue(k, fx * left_y);
+                        w01_ub.SetValue(k, left_x * fy);
                         w11_ub.SetValue(k, fx * fy);
                         if (calc_uv) {
                             fx_ub.SetValue(k, fx);
@@ -250,10 +259,13 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_fine_kernel(
                             const int32_t px = px_ub.GetValue(k);
                             const float g_out = gout_g.GetValue(g_chan_base + px);
                             const float g_lv = g_out * lw_ub.GetValue(k);
-                            const int32_t i00 = c_off + i00_ub.GetValue(k);
-                            const int32_t i10 = i00 + 1;
-                            const int32_t i01 = i00 + V05_BWD_TILE_HALO;
-                            const int32_t i11 = i01 + 1;
+                            const int32_t packed_idx = i00_ub.GetValue(k);
+                            const int32_t i00 = c_off + (packed_idx & 2047);
+                            const int32_t dx = (packed_idx & 2048) ? 0 : 1;
+                            const int32_t dy = (packed_idx & 4096) ? 0 : V05_BWD_TILE_HALO;
+                            const int32_t i10 = i00 + dx;
+                            const int32_t i01 = i00 + dy;
+                            const int32_t i11 = i01 + dx;
 
                             if (calc_uv) {
                                 const float fx = fx_ub.GetValue(k);
@@ -634,10 +646,12 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
                         const int32_t lw = dims_g.GetValue(lv * 2 + 1);
                         const float sx = u * static_cast<float>(lw) - 0.5f;
                         const float sy = v * static_cast<float>(lh) - 0.5f;
-                        const int32_t ix0 = v05_bwd_floor_f32(sx);
-                        const int32_t iy0 = v05_bwd_floor_f32(sy);
-                        const float fx = sx - static_cast<float>(ix0);
-                        const float fy = sy - static_cast<float>(iy0);
+                        const int32_t ix0 = v05_base(u, lw, sx);
+                        const int32_t iy0 = v05_base(v, lh, sy);
+                        const float fx = v05_fraction(u, lw, ix0, sx);
+                        const float fy = v05_fraction(v, lh, iy0, sy);
+                        const float left_x = v05_complement(u, lw, ix0, sx, fx);
+                        const float left_y = v05_complement(v, lh, iy0, sy, fy);
                         const int32_t x0 = v05_bwd_map_idx(ix0, lw, boundary);
                         const int32_t x1 = v05_bwd_map_idx(ix0 + 1, lw, boundary);
                         const int32_t y0 = v05_bwd_map_idx(iy0, lh, boundary);
@@ -657,9 +671,9 @@ extern "C" __global__ __aicore__ void trilinear_v05_bwd_coarse_combine_kernel(
                             dv_ub.SetValue(k, dv_ub.GetValue(k) + g_lv * (r1 - r0) * static_cast<float>(lh));
                             if (active_lod != 0u) dl_ub.SetValue(k, dl_ub.GetValue(k) + g_out * sval * lod_sign);
                         }
-                        const float w00 = (1.0f - fx) * (1.0f - fy);
-                        const float w10 = fx * (1.0f - fy);
-                        const float w01 = (1.0f - fx) * fy;
+                        const float w00 = left_x * left_y;
+                        const float w10 = fx * left_y;
+                        const float w01 = left_x * fy;
                         const float w11 = fx * fy;
                         dc_ub.SetValue(c_off + y0 * lw + x0, dc_ub.GetValue(c_off + y0 * lw + x0) + g_lv * w00);
                         dc_ub.SetValue(c_off + y0 * lw + x1, dc_ub.GetValue(c_off + y0 * lw + x1) + g_lv * w10);
@@ -785,7 +799,7 @@ extern "C" void trilinear_v05_backward_do(
             swizzled_gm, level_dims_gm, tile_meta_gm, task_meta_gm, tile_off_gm, bin_entries_gm,
             csr_u_gm, csr_v_gm, csr_lod_gm, grad_out_gm, split_d_interior_gm, halo_grad_gm,
             slot_bwd_gm, channels, tile_elems, halo_strip_elems, levels, total_tasks, n, max_entries,
-            need_grad_uv, storage_dtype);
+            need_grad_uv, storage_dtype, boundary);
     }
     if (total_fine_tiles > 0) {
         unpack_and_fold_halo_v05_kernel<<<blockDim, nullptr, stream>>>(

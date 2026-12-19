@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 from typing import Tuple
 
@@ -13,7 +13,9 @@ try:
 except ImportError:
     torch_npu = None
 
-from . import _ascend_diffrast_c as _C
+from ._native import NativeExtensionUnavailable, load_extension
+
+_C, NATIVE_EXTENSION_AVAILABLE = load_extension()
 
 _GRID_CACHE: dict[Tuple[int, int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -175,7 +177,7 @@ class _AntialiasFn(torch.autograd.Function):
         if ctx.inplace_delta:
             pos, tri_i64, packed, active_edges, core_counts, delta_buf = ctx.saved_tensors
             d_img_soa, d_tri_screen = _C.antialias_sparse_delta_bwd(
-                grad_out_soa.contiguous(), packed, active_edges, core_counts, delta_buf, H, W, block_dim
+                grad_out_soa.clone(memory_format=torch.contiguous_format), packed, active_edges, core_counts, delta_buf, H, W, block_dim
             )
             g_pos_aa = _screen_grad_to_clip_grad(pos, tri_i64, d_tri_screen, H, W)
             return d_img_soa, None, g_pos_aa, None, None, None, None, None
@@ -226,6 +228,7 @@ from .fused import FusedRenderFunction, RenderWorkspace, fused_render  # noqa: E
 from .texture import texture  # noqa: E402
 from .autopilot import hybrid_autopilot
 from . import baking  # noqa: E402
+from . import ibl, shading  # noqa: E402
 from .baking import (  # noqa: E402
     CameraBatch,
     LaplacianTexturePyramid,
@@ -285,6 +288,8 @@ __all__ = [
     "FusedRenderFunction",
     "fused_render",
     "baking",
+    "ibl",
+    "shading",
     "PBRChannelSpec",
     "CameraBatch",
     "PreparedGeometry",
@@ -301,5 +306,7 @@ __all__ = [
     "unpack_pbr_atlas",
     "export_pbr_maps",
     "export_glb",
+    "NATIVE_EXTENSION_AVAILABLE",
+    "NativeExtensionUnavailable",
     "__version__",
 ]

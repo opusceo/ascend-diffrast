@@ -12,8 +12,24 @@ from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
 
 
+SKIP_NATIVE_ENV = "ASCEND_DIFFRAST_SKIP_NATIVE_BUILD"
+
+
+def _skip_native_build() -> bool:
+    value = os.environ.get(SKIP_NATIVE_ENV, "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
 class CMakeBuildExt(build_ext):
     def build_extension(self, ext: Extension) -> None:
+        if _skip_native_build():
+            print(
+                f"WARNING: {SKIP_NATIVE_ENV} is set; skipping CMake/Ascend C build. "
+                "This install is for packaging/CI smoke checks only and cannot "
+                "execute native ascend_diffrast operators.",
+                file=sys.stderr,
+            )
+            return
         src_dir = Path(__file__).resolve().parent
         build_dir = src_dir / "build_py"
         build_dir.mkdir(parents=True, exist_ok=True)
@@ -22,7 +38,6 @@ class CMakeBuildExt(build_ext):
         if not cann_path:
             for candidate in (
                 "/usr/local/Ascend/ascend-toolkit/latest",
-                "/home/developer/Ascend/cann-9.0.0",
             ):
                 if Path(candidate).exists():
                     cann_path = candidate
@@ -54,19 +69,21 @@ class CMakeBuildExt(build_ext):
         # Copy built .so to setuptools' expected build_lib path for PEP 660 editable installs
         ext_fullpath = Path(self.get_ext_fullpath(ext.name))
         ext_fullpath.parent.mkdir(parents=True, exist_ok=True)
-        built_candidates = sorted((src_dir / "python" / "ascend_diffrast").glob("_ascend_diffrast_c*.so"))
-        if built_candidates and built_candidates[0].resolve() != ext_fullpath.resolve():
-            shutil.copy2(built_candidates[0], ext_fullpath)
+        built = src_dir / "python" / "ascend_diffrast" / ext_fullpath.name
+        if not built.is_file() or built.is_symlink() or built.stat().st_size == 0:
+            raise RuntimeError(f"Missing native module for the current ABI: {built.name}")
+        if built.resolve() != ext_fullpath.resolve():
+            shutil.copy2(built, ext_fullpath)
 
 
 setup(
     name="ascend_diffrast",
-    version="0.6.0",
+    version="0.7.0",
     description="Pure Ascend C AI Vector SIMD differentiable rasterization and trilinear mipmap engine for Ascend 910C + torch_npu",
     package_dir={"": "python"},
     packages=find_packages(where="python"),
     ext_modules=[Extension("ascend_diffrast._ascend_diffrast_c", sources=[])],
     cmdclass={"build_ext": CMakeBuildExt},
-    python_requires=">=3.10",
+    python_requires=">=3.11",
     zip_safe=False,
 )

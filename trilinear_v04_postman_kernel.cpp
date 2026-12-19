@@ -1,4 +1,4 @@
-// Ascend C kernels for ascend-diffrast v0.4.0 Pillar 1 (Shared Postman +
+// Ascend C kernels for ascend-diffrast v0.4.0 Wave 4 Pillar 1 (Shared Postman +
 // 4-stream CSR Payload Packing) and Pillar 2 (Tile-Swizzled 33x33 + Coarse Packing).
 //
 // Kernels:

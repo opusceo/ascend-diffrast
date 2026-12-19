@@ -5,9 +5,12 @@ Builds (or unpacks) an sdist and fails if any shipped .py file would raise
 SyntaxError (including misplaced ``from __future__`` imports). Also checks
 that setuptools 65.5-era metadata loading accepts ``pyproject.toml``.
 
+Uses the version declared in pyproject.toml; packaging scripts never hardcode
+a release archive version. Python 3.11 or newer is required.
+
 Usage:
   python scripts/check_sdist_packaging.py
-  python scripts/check_sdist_packaging.py --sdist dist/ascend_diffrast-0.6.0.tar.gz
+  python scripts/check_sdist_packaging.py --sdist dist/ascend_diffrast-<version>.tar.gz
 """
 
 from __future__ import annotations
@@ -166,6 +169,9 @@ def main() -> int:
         help="Print and keep the unpack directory",
     )
     args = ap.parse_args()
+    if sys.version_info < (3, 11):
+        print("ERROR: Python >= 3.11 is required", file=sys.stderr)
+        return 2
 
     tmp = Path(tempfile.mkdtemp(prefix="ascend-diffrast-sdist-check-"))
     try:
@@ -179,7 +185,8 @@ def main() -> int:
         print(f"SDIST {sdist}")
 
         with tarfile.open(sdist, "r:gz") as tf:
-            tf.extractall(tmp / "unpack")
+            from safe_sdist import unpack
+            unpack(tf, tmp / "unpack")
         roots = [p for p in (tmp / "unpack").iterdir() if p.is_dir()]
         if len(roots) != 1:
             print(f"ERROR: expected one top-level dir, got {roots}", file=sys.stderr)
@@ -195,7 +202,10 @@ def main() -> int:
             "setup.py",
             "pyproject.toml",
             "python/ascend_diffrast/__init__.py",
+            "python/ascend_diffrast/_native.py",
             "python/ascend_diffrast/mipmap.py",
+            "python/ascend_diffrast/baking.py",
+            "scripts/check_clean_install.py",
             "python/ascend_diffrast_ext.cpp",
             "python/fused_pipeline.hpp",
             "trilinear_v04_plan.h",
@@ -203,14 +213,14 @@ def main() -> int:
             "trilinear_v04_forward_kernel.cpp",
             "trilinear_v04_backward_kernel.cpp",
             "trilinear_v04_postman_kernel.cpp",
-            "benchmarks/ab_bench.py",
-            "benchmarks/bench_archive.py",
-            "benchmarks/bench_process.py",
+            "benchmarks/wave5_ab.py",
+            "benchmarks/wave5_archive.py",
+            "benchmarks/wave5_process.py",
             "tests/test_trilinear_v04_offline.py",
             "tests/test_trilinear_v04_cache_state.cpp",
-            "tests/test_bench_safety_offline.py",
-            "tests/test_trilinear_v04_graph_npu.py",
-            "tests/npu_preflight.py",
+            "tests/test_wave5_safety_offline.py",
+            "tests/test_trilinear_v04_wave51_npu.py",
+            "tests/wave5_npu_preflight.py",
         ]
         missing = [r for r in required if not (root / r).is_file()]
         if missing:

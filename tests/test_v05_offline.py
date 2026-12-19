@@ -1,4 +1,4 @@
-"""Offline Python unit tests for ascend-diffrast v0.5.0 API and dispatch."""
+"""Offline Python unit tests for ascend-diffrast v0.5.0 Step 2 API and dispatch."""
 from __future__ import annotations
 
 import importlib.util

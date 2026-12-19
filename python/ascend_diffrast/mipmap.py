@@ -69,12 +69,12 @@ def _should_use_v05(h: int, w: int, channels: int, coarse_budget_bytes: int, bac
 
 
 def get_trilinear_backend() -> str:
-    """Return the active default trilinear backend ('v03' or 'v04')."""
+    """Return the active default trilinear backend ('v03', 'v04' or 'v05')."""
     return _DEFAULT_TRILINEAR_BACKEND
 
 
 def set_trilinear_backend(backend: str) -> str:
-    """Set the default trilinear backend ('v03' or 'v04') for A/B testing."""
+    """Set the default trilinear backend ('v03', 'v04' or 'v05') for A/B testing."""
     global _DEFAULT_TRILINEAR_BACKEND
     _DEFAULT_TRILINEAR_BACKEND = _validate_trilinear_backend(backend)
     return _DEFAULT_TRILINEAR_BACKEND
@@ -802,6 +802,8 @@ def trilinear_forward(
         pyramid, base_shape, uv, tri_id, lod, uv_da, boundary_mode, block_dim
     )
     selected = _validate_trilinear_backend(backend)
+    if selected == "v05":
+        raise ValueError("Use trilinear_texture for v05 sampling")
     if selected == "v04":
         capturing = _is_current_stream_capturing()
         _prepare_plan_cache(plan_cache, capturing)
@@ -875,9 +877,13 @@ def trilinear_backward(
         pyramid, base_shape, uv, tri_id, lod, uv_da, boundary_mode, block_dim
     )
     _check_npu_fp32_tensor(grad_out, "grad_out")
+    if grad_out.device != pyramid.device:
+        raise ValueError("Gradient and pyramid must share one NPU")
     if grad_out.dim() != 2 or tuple(grad_out.shape) != (3, n):
         raise ValueError("grad_out must have shape [3, N]")
     selected = _validate_trilinear_backend(backend)
+    if selected == "v05":
+        raise ValueError("Use trilinear_texture for v05 sampling")
     if selected == "v04":
         capturing = _is_current_stream_capturing()
         _prepare_plan_cache(plan_cache, capturing)
@@ -952,6 +958,8 @@ class _TrilinearTextureFn(torch.autograd.Function):
         if storage_dtype_id != 0 and not use_v05:
             use_v05 = True
         capturing = _is_current_stream_capturing() if backend in ("v04", "v05") else False
+        if use_v05 and capturing:
+            raise RuntimeError("v05 requires eager execution with a per-forward workspace")
         if backend in ("v04", "v05"):
             _prepare_plan_cache(plan_cache, capturing)
         pyramid = build_mipmap_pyramid(tex_soa, block_dim=block_dim)
@@ -961,20 +969,11 @@ class _TrilinearTextureFn(torch.autograd.Function):
         uv_da_c = uv_da.contiguous() if uv_da is not None else None
         if use_v05:
             _C = _load_extension("trilinear_v05_forward")
-            native_cache = None
-            if plan_cache is not None:
-                native_cache = getattr(plan_cache, "_v05_native", None)
-                if native_cache is None:
-                    native_cache = _C.create_trilinear_v05_plan_cache(
-                        h, w, channels, int(uv_c.shape[1]), tex_soa.device,
-                        boundary_mode, coarse_budget_bytes, bool(frozen_geometry), storage_dtype_id
-                    )
-                    plan_cache._v05_native = native_cache
-            else:
-                native_cache = _C.create_trilinear_v05_plan_cache(
-                    h, w, channels, int(uv_c.shape[1]), tex_soa.device,
-                    boundary_mode, coarse_budget_bytes, bool(frozen_geometry), storage_dtype_id
-                )
+            # Swizzled samples belong to this autograd node, even for static UVs.
+            native_cache = _C.create_trilinear_v05_plan_cache(
+                h, w, channels, int(uv_c.shape[1]), tex_soa.device,
+                boundary_mode, coarse_budget_bytes, bool(frozen_geometry), storage_dtype_id
+            )
             out = _C.trilinear_v05_forward(
                 pyramid.contiguous(),
                 h,
@@ -1326,7 +1325,7 @@ def interpolate_trilinear(
     ``backend="v03"`` selects the original fused kernel. ``backend="v04"``
     evaluates the same barycentric UV mapping and passes it to the v04
     trilinear engine, including its optional versioned plan cache. The global
-    default remains v03.
+    default remains v03 during Wave 5.
     """
     for name, t in (("tex", tex), ("vertex_uv", vertex_uv), ("rast", rast), ("lod", lod)):
         _check_npu_fp32_tensor(t, name)
@@ -1340,6 +1339,8 @@ def interpolate_trilinear(
             (torch.int32, torch.int64) or tri.ndim != 2 or tri.shape[1] != 3 or not tri.shape[0]):
         raise ValueError("Expected nonempty NPU integer triangles [T,3]")
     selected = _validate_trilinear_backend(backend)
+    if selected == "v05":
+        raise ValueError("Use trilinear_texture for v05 sampling")
     ids = rast[3]
     if validate_indices:
         if ((tri < 0) | (tri >= vertex_uv.shape[0])).any().item():

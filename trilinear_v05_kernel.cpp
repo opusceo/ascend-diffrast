@@ -6,6 +6,7 @@
 // Zero GM atomics, 100% static shapes per pass for NPUGraph, MTE3 DataCopyPad
 // for all GM writes.
 #include "kernel_operator.h"
+#include "trilinear_v05_fraction.h"
 
 constexpr int32_t V05_CORES = 32;
 constexpr int32_t V05_BATCH = 256;
@@ -292,8 +293,8 @@ extern "C" __global__ __aicore__ void trilinear_v05_postman_count_kernel(
                 if (l0 < coarse_start_level) {
                     const int32_t lh = dims_g.GetValue(l0 * 2 + 0);
                     const int32_t lw = dims_g.GetValue(l0 * 2 + 1);
-                    const int32_t ix = v05_map_idx(v05_floor_f32(u * static_cast<float>(lw) - 0.5f), lw, boundary);
-                    const int32_t iy = v05_map_idx(v05_floor_f32(v * static_cast<float>(lh) - 0.5f), lh, boundary);
+                    const int32_t ix = v05_map_idx(v05_base(u, lw, u * static_cast<float>(lw) - 0.5f), lw, boundary);
+                    const int32_t iy = v05_map_idx(v05_base(v, lh, v * static_cast<float>(lh) - 0.5f), lh, boundary);
                     t0 = fbase_g.GetValue(l0) + (iy / V05_TILE_INTERIOR) * ntx_g.GetValue(l0) + (ix / V05_TILE_INTERIOR);
                     if (t0 >= pass_tile_base && t0 < pass_tile_end) {
                         const int32_t local_t = t0 - pass_tile_base;
@@ -303,8 +304,8 @@ extern "C" __global__ __aicore__ void trilinear_v05_postman_count_kernel(
                 if (l1 != l0 && l1 < coarse_start_level) {
                     const int32_t lh = dims_g.GetValue(l1 * 2 + 0);
                     const int32_t lw = dims_g.GetValue(l1 * 2 + 1);
-                    const int32_t ix = v05_map_idx(v05_floor_f32(u * static_cast<float>(lw) - 0.5f), lw, boundary);
-                    const int32_t iy = v05_map_idx(v05_floor_f32(v * static_cast<float>(lh) - 0.5f), lh, boundary);
+                    const int32_t ix = v05_map_idx(v05_base(u, lw, u * static_cast<float>(lw) - 0.5f), lw, boundary);
+                    const int32_t iy = v05_map_idx(v05_base(v, lh, v * static_cast<float>(lh) - 0.5f), lh, boundary);
                     t1 = fbase_g.GetValue(l1) + (iy / V05_TILE_INTERIOR) * ntx_g.GetValue(l1) + (ix / V05_TILE_INTERIOR);
                     if (t1 >= pass_tile_base && t1 < pass_tile_end) {
                         const int32_t local_t = t1 - pass_tile_base;
@@ -513,7 +514,8 @@ extern "C" __global__ __aicore__ void trilinear_v05_fwd_fine_kernel(
     int32_t total_tasks,
     int32_t max_entries,
     int32_t storage_dtype,
-    int32_t vec_len) {
+    int32_t vec_len,
+    int32_t boundary) {
     const int32_t cid = AscendC::GetBlockIdx();
     if (cid >= V05_CORES || channels < 1 || total_tasks <= 0) {
         return;
@@ -640,22 +642,28 @@ extern "C" __global__ __aicore__ void trilinear_v05_fwd_fine_kernel(
             for (int32_t k = 0; k < cnt; ++k) {
                 const float sx = u_ub.GetValue(k) * static_cast<float>(lw) - 0.5f;
                 const float sy = v_ub.GetValue(k) * static_cast<float>(lh) - 0.5f;
-                const int32_t ix = v05_floor_f32(sx);
-                const int32_t iy = v05_floor_f32(sy);
-                const float fx = sx - static_cast<float>(ix);
-                const float fy = sy - static_cast<float>(iy);
-                int32_t lx = ix - x_base;
-                int32_t ly = iy - y_base;
+                const int32_t ix = v05_base(u_ub.GetValue(k), lw, sx);
+                const int32_t iy = v05_base(v_ub.GetValue(k), lh, sy);
+                const float fx = v05_fraction(u_ub.GetValue(k), lw, ix, sx);
+                const float fy = v05_fraction(v_ub.GetValue(k), lh, iy, sy);
+                const float left_x = v05_complement(u_ub.GetValue(k), lw, ix, sx, fx);
+                const float left_y = v05_complement(v_ub.GetValue(k), lh, iy, sy, fy);
+                const int32_t mx0 = v05_map_idx(ix, lw, boundary);
+                const int32_t my0 = v05_map_idx(iy, lh, boundary);
+                const int32_t dx = (boundary != 0 && mx0 == v05_map_idx(ix + 1, lw, boundary)) ? 0 : 1;
+                const int32_t dy = (boundary != 0 && my0 == v05_map_idx(iy + 1, lh, boundary)) ? 0 : V05_TILE_HALO;
+                int32_t lx = mx0 - x_base;
+                int32_t ly = my0 - y_base;
                 if (lx < 0) lx = 0; else if (lx >= V05_TILE_INTERIOR) lx = V05_TILE_INTERIOR - 1;
                 if (ly < 0) ly = 0; else if (ly >= V05_TILE_INTERIOR) ly = V05_TILE_INTERIOR - 1;
                 const int32_t i00 = ly * V05_TILE_HALO + lx;
                 off00_ub.SetValue(k, static_cast<uint32_t>(i00 * 4));
-                off10_ub.SetValue(k, static_cast<uint32_t>((i00 + 1) * 4));
-                off01_ub.SetValue(k, static_cast<uint32_t>((i00 + V05_TILE_HALO) * 4));
-                off11_ub.SetValue(k, static_cast<uint32_t>((i00 + V05_TILE_HALO + 1) * 4));
-                w00_ub.SetValue(k, (1.0f - fx) * (1.0f - fy));
-                w10_ub.SetValue(k, fx * (1.0f - fy));
-                w01_ub.SetValue(k, (1.0f - fx) * fy);
+                off10_ub.SetValue(k, static_cast<uint32_t>((i00 + dx) * 4));
+                off01_ub.SetValue(k, static_cast<uint32_t>((i00 + dy) * 4));
+                off11_ub.SetValue(k, static_cast<uint32_t>((i00 + dy + dx) * 4));
+                w00_ub.SetValue(k, left_x * left_y);
+                w10_ub.SetValue(k, fx * left_y);
+                w01_ub.SetValue(k, left_x * fy);
                 w11_ub.SetValue(k, fx * fy);
             }
             for (int32_t k = cnt; k < cnt_align; ++k) {
@@ -853,10 +861,12 @@ extern "C" __global__ __aicore__ void trilinear_v05_fwd_coarse_combine_kernel(
                             const int32_t c_off = coff_g.GetValue(lv) + c * lh * lw;
                             const float sx = u * static_cast<float>(lw) - 0.5f;
                             const float sy = v * static_cast<float>(lh) - 0.5f;
-                            const int32_t ix0 = v05_floor_f32(sx);
-                            const int32_t iy0 = v05_floor_f32(sy);
-                            const float fx = sx - static_cast<float>(ix0);
-                            const float fy = sy - static_cast<float>(iy0);
+                            const int32_t ix0 = v05_base(u, lw, sx);
+                            const int32_t iy0 = v05_base(v, lh, sy);
+                            const float fx = v05_fraction(u, lw, ix0, sx);
+                            const float fy = v05_fraction(v, lh, iy0, sy);
+                            const float left_x = v05_complement(u, lw, ix0, sx, fx);
+                            const float left_y = v05_complement(v, lh, iy0, sy, fy);
                             const int32_t x0 = v05_map_idx(ix0, lw, boundary);
                             const int32_t x1 = v05_map_idx(ix0 + 1, lw, boundary);
                             const int32_t y0 = v05_map_idx(iy0, lh, boundary);
@@ -865,7 +875,7 @@ extern "C" __global__ __aicore__ void trilinear_v05_fwd_coarse_combine_kernel(
                             const float v10 = coarse_ub.GetValue(c_off + y0 * lw + x1);
                             const float v01 = coarse_ub.GetValue(c_off + y1 * lw + x0);
                             const float v11 = coarse_ub.GetValue(c_off + y1 * lw + x1);
-                            s_val = (v00 + fx * (v10 - v00)) + fy * ((v01 + fx * (v11 - v01)) - (v00 + fx * (v10 - v00)));
+                            s_val = (v00 * left_x + v10 * fx) * left_y + (v01 * left_x + v11 * fx) * fy;
                         }
                         if (slot == 0) s0 = s_val;
                         else s1 = s_val;
@@ -969,7 +979,7 @@ extern "C" void trilinear_v05_forward_do(
             swizzled_gm, level_dims_gm, level_planar_offsets_gm, level_fine_tile_base_gm,
             tile_meta_gm, task_meta_gm, tile_off_gm, bin_entries_gm,
             csr_u_gm, csr_v_gm, csr_lod_gm, slot_fwd_soa_gm,
-            channels, tile_elems, levels, total_tasks, max_entries, storage_dtype, fwd_vec_len);
+            channels, tile_elems, levels, total_tasks, max_entries, storage_dtype, fwd_vec_len, boundary);
     }
     trilinear_v05_fwd_coarse_combine_kernel<<<blockDim, nullptr, stream>>>(
         coarse_buf_gm, level_dims_gm, level_coarse_offsets_gm, uv_gm, lod_gm, tri_id_gm,

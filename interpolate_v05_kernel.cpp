@@ -1,4 +1,4 @@
-// Ascend C kernels for ascend-diffrast v0.5.0:
+// Ascend C kernels for ascend-diffrast v0.5.0 Step 1/2:
 //   dr.interpolate backward for numTris > 32 via Triangle-Group CSR Reduction.
 //
 // Zero GM atomics, 100% static shapes for NPUGraph, ignores background

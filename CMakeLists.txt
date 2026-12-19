@@ -10,7 +10,7 @@ endif()
 
 set(RUN_MODE "npu" CACHE STRING "Execution mode (npu)")
 set(SOC_VERSION "Ascend910_9362" CACHE STRING "Ascend SoC version")
-set(ASCEND_CANN_PACKAGE_PATH "/home/developer/Ascend/cann-9.0.0" CACHE STRING "CANN root path")
+set(ASCEND_CANN_PACKAGE_PATH "$ENV{ASCEND_HOME_PATH}" CACHE STRING "CANN root path")
 option(BUILD_PYTHON_EXT "Build pybind11 + torch_npu Python extension" OFF)
 
 include(${ASCEND_CANN_PACKAGE_PATH}/aarch64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake)
@@ -79,8 +79,13 @@ add_executable(test_trilinear_v04_plan
     tests/test_trilinear_v04_plan.cpp
 )
 
-add_executable(test_v05_plan
-    tests/test_v05_plan.cpp
+add_executable(test_v05_step1_plan
+    tests/test_v05_step1_plan.cpp
+)
+
+# Host-only arithmetic check for shared v05 fraction/base indexing; no CANN deps.
+add_executable(test_v07062_fraction
+    tests/test_v07062_fraction.cpp
 )
 
 add_executable(test_trilinear_v04_cache_state
@@ -143,7 +148,7 @@ if(BUILD_PYTHON_EXT)
     )
     set_target_properties(_ascend_diffrast_c PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python/ascend_diffrast"
-        BUILD_RPATH "${TORCH_DIR}/lib;${TORCH_NPU_DIR}/lib"
-        INSTALL_RPATH "${TORCH_DIR}/lib;${TORCH_NPU_DIR}/lib"
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "$ORIGIN/../torch/lib;$ORIGIN/../torch_npu/lib"
     )
 endif()

@@ -748,6 +748,8 @@ extern "C" __global__ __aicore__ void antialias_bwd_sparse_delta_kernel(
             int32_t q = edge_i32.GetValue(o + 1);
             int32_t tIdx = edge_i32.GetValue(o + 2);
             int32_t flags = edge_i32.GetValue(o + 3);
+            if (p < 0 || p >= nPix || q < 0 || q >= nPix ||
+                tIdx < 0 || tIdx >= numTris || (flags & 3) == 3) continue;
             float beta = edge_f32.GetValue(o + 5);
             float eIn = edge_f32.GetValue(o + 6);
             float eOut = edge_f32.GetValue(o + 7);
@@ -813,6 +815,7 @@ extern "C" __global__ __aicore__ void antialias_bwd_sparse_delta_apply_kernel(
     GM_ADDR delta_buf_gm,
     int32_t H,
     int32_t W,
+    int32_t numTris,
     int32_t max_edges_per_core) {
     int32_t cid = AscendC::GetBlockIdx();
     if (cid >= AA_SP_NUM_CORES) return;
@@ -848,6 +851,10 @@ extern "C" __global__ __aicore__ void antialias_bwd_sparse_delta_apply_kernel(
         for (int32_t i = 0; i < b_cnt; ++i) {
             int32_t p = edge_i32.GetValue(i * 8 + 0);
             int32_t q = edge_i32.GetValue(i * 8 + 1);
+            int32_t tIdx = edge_i32.GetValue(i * 8 + 2);
+            int32_t flags = edge_i32.GetValue(i * 8 + 3);
+            if (p < 0 || p >= nPix || q < 0 || q >= nPix ||
+                tIdx < 0 || tIdx >= numTris || (flags & 3) == 3) continue;
             for (int32_t c = 0; c < 3; ++c) {
                 float d = delta_f32.GetValue(i * 8 + c);
                 atom_scalar.SetValue(0, -d);
@@ -907,5 +914,5 @@ extern "C" void launch_antialias_bwd_sparse_delta(
         H, W, numTris, max_edges_per_core);
     antialias_bwd_sparse_delta_apply_kernel<<<blockDim, nullptr, stream>>>(
         d_img_inplace_gm, active_edges_gm, core_counts_gm, delta_buf_gm,
-        H, W, max_edges_per_core);
+        H, W, numTris, max_edges_per_core);
 }

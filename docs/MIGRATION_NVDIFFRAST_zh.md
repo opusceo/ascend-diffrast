@@ -12,11 +12,11 @@
 |---|---|---|
 | `glctx = dr.RasterizeCudaContext()` | *(无需上下文)* | 无状态 NPU 算子；`v0.4.0` 静态复用可通过 `dr.create_trilinear_plan_cache(...)` 创建缓存句柄 |
 | `rast, rast_db = dr.rasterize(glctx, pos, tri, res)` | `rast = dr.rasterize(pos, tri, (H, W))` | 返回 SoA `[4, H*W]` FP32；`rast[3]` 为从 1 开始的 `tri_id`（`0` 表示背景） |
-| `out, out_da = dr.interpolate(attr, rast, tri, rast_db=...)` | `out = dr.interpolate(attr, rast, tri, (H, W))` | 返回 SoA `[C, H*W]`；取前两通道 `uv_soa = out[:2].contiguous()` |
+| `out, out_da = dr.interpolate(attr, rast, tri, rast_db=...)` | `out = dr.interpolate(attr, rast, tri, (H, W))` | 返回 SoA `[3, H*W]`；取前两通道 `uv_soa = out[:2].contiguous()` |
 | `dr.texture(tex, uv, filter_mode='linear', boundary_mode=...)` | `dr.texture(tex_soa, uv_soa, rast, boundary_mode="wrap"\|"clamp")` | 双线性采样，纹理为 SoA `[3, H, W]` |
-| `dr.texture(tex, uv, uv_da=..., filter_mode='linear-mipmap-linear')` | `dr.trilinear_texture(tex_soa, uv_soa, rast, lod=..., uv_da=..., boundary_mode=..., backend="v04", plan_cache=..., frozen_geometry=...)` | 原生面积加权 NPOT Mipmap 与三线性过滤（`v0.3.0` / `v0.4.0`） |
+| `dr.texture(tex, uv, uv_da=..., filter_mode='linear-mipmap-linear')` | `dr.trilinear_texture(tex_soa, uv_soa, rast, lod=..., boundary_mode=..., backend="v04", plan_cache=..., frozen_geometry=...)` | 原生面积加权 NPOT Mipmap 与三线性过滤（`v0.3.0` / `v0.4.0`） |
 | *(手动重心插值 + 纹理采样)* | `dr.interpolate_trilinear(tex_soa, vertex_uv, rast, tri, lod=..., boundary_mode=..., backend="v03"\|"v04", plan_cache=..., frozen_geometry=...)` | 融合重心插值与显式 LOD 三线性采样；默认后端仍为 `v03` |
-| `dr.antialias(color, rast, pos, tri)` | `dr.antialias(img_soa, rast, pos, tri, (H, W))` | 稀疏轮廓抗锯齿（`SparseAA`），零 GM 原子操作 |
+| `dr.antialias(color, rast, pos, tri)` | `dr.antialias(img_soa, rast, pos, tri, (H, W))` | 默认稠密模式，稀疏模式需设置 `inplace_delta=True` |
 | 手动 `torch.cuda.CUDAGraph` | `step = dr.hybrid_autopilot(loss_fn, optimizer, warmup=3, plan_cache=cache)` | 自动将 `forward + loss + backward` 捕获为 `NPUGraph`；v0.4 需要传入 cache lease，并在结束后调用 `step.release()` |
 
 ---
@@ -45,7 +45,7 @@
 
 ## 3. 开启 `v0.4.0` 加速与 `frozen_geometry`
 
-为保持向后兼容，默认 `dr.get_trilinear_backend()` 为 `"v03"`。可通过全局或单次调用参数启用 `v0.4.0`（Shared Postman + `33×33` Swizzle + `80 KB` Mode B）：
+默认使用 v03。显式选择 v04 可使用缓存。
 
 ```python
 import torch, torch_npu
@@ -78,7 +78,7 @@ def loss_fn():
 ```
 
 - **首次前向**在 `cache` 中构建 Shared Postman CSR 及 `(u, v, lod)` 负载。
-- **后续前向与反向**完全跳过 Postman 排序（排序开销 **`0.000 ms`**，在 Ascend 910C `512²×8` 负载下相比 `v0.3.0` 最高提速 **`7.08×`**）。
+- 几何不变时可复用 v04 的排序结果。
 - **版本化失效：** `cache` 绑定 `uv`、从 1 开始的 `tri_id` 以及 `lod`/`uv_da` 的张量身份与 PyTorch 版本号。替换张量或原地更新其中任一项时，即使 `frozen_geometry=True` 也会重建 CSR；无版本号的推理张量会 fail-closed 并重建。绕过 PyTorch 版本计数器的原始设备写入仍需显式调用 `cache.invalidate()`。
 - **动态几何：** 每步改变几何时使用 `frozen_geometry=False`；同一步的前向与反向仍共享 CSR。反向始终重新打包当前 Mipmap 金字塔，因此仅纹理变化时可安全复用 CSR。
 - **并发 stream 与线程：** 主机侧缓存状态及派生的 Python 几何数据均有锁保护。同一 stream 上的调用保持异步并由该 stream 保证顺序；另一 stream 的非捕获调用会先显式同步前一 stream，再复用唯一的工作区，因此并发调用不会观察到被部分覆盖的 CSR 或打包纹理缓冲区。跨 stream 复用会因此串行化；同一 stream 保持正常流顺序。
@@ -102,7 +102,7 @@ finally:
     step.release()  # 卸载图并归还 cache 所有权
 ```
 
-`v0.4.0` 全部核函数均满足 **100% 静态张量形状**、**零 GM 原子操作** 与 **零 `.item()` 主机同步**，`NPUGraph` 可稳定捕获完整 `forward + loss + backward` 流程，优化器更新则在 eager 模式下执行（910C 实测 **`7.00×`** 加速且数值误差 **`0.0`**）。
+仅对已验证的 v04 配置进行图捕获。
 
 ---
 
@@ -111,5 +111,11 @@ finally:
 1. **环境变量：** 运行或编译前务必执行 `source "${ASCEND_HOME_PATH}/set_env.sh"`（CANN 9.0.0）。
 2. **连续性：** 确保 `tex_soa`、`uv_soa`、`rast`、`lod` 均为 `npu:0` 上的 `.contiguous()` 张量，避免隐式拷贝。
 3. **禁止在 `loss_fn` 内调用 `.item()`：** 在 `hybrid_autopilot` 捕获的函数体内调用 `.item()` 或 `.cpu()` 会打断图捕获；请在 `step()` 返回后再读取标量损失。
-4. **显存权衡：** `v0.4.0` 为存放静态 CSR 与 `33×33` Swizzled 缓冲区，在 `512²×8` 下峰值已分配显存约为 `v0.3.0` 的 `1.7×`（`~414 MB` vs `~243 MB`），换取 **`6.12×`–`7.08×`** 的端到端加速。
-5. **几何形变场景：** 配合 `dr.rasterize` + `dr.interpolate` + `dr.antialias`（`SparseAA`）时使用 `frozen_geometry=False`；eager 前向与反向仍在同一步共享 CSR。捕获后的 v0.4 图绑定一份冻结几何，几何变化后必须卸载并重新捕获。
+4. 规划时应考虑缓存和临时缓冲区的显存开销。
+5. 几何变化时请关闭 frozen_geometry 并重新捕获图。
+
+---
+
+## 6. 从 0.6 升级
+
+最低 Python 版本由 3.10 升至 3.11。重新编译扩展，检查 dr.NATIVE_EXTENSION_AVAILABLE 并运行原生预检。默认后端仍为 v03。非二次幂纹理及接缝附近可能产生不同的数值，请重新验证原结果。多通道采样使用 trilinear_texture 和显式 v05。v05 不支持图捕获。光栅化反向最多支持 32 个三角形。详见[安装和限制](INSTALL.md)。

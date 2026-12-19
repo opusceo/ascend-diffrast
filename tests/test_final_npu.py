@@ -7,7 +7,7 @@ import torch
 import torch_npu
 import ascend_diffrast as dr
 
-VECTORS = Path(__file__).resolve().parents[3] / "research/reference/mipmap/vectors"
+VECTORS = Path(__file__).resolve().parent / "vectors"
 
 
 def tensor(x, **kw):

@@ -1,4 +1,4 @@
-// Host-side planning for ascend-diffrast v0.5.0:
+// Host-side planning for ascend-diffrast v0.5.0 Step 1:
 //   1. General C-channel SoA textures and feature maps ([C, H, W], C >= 1)
 //      with dynamic 512B/32B alignment and fail-closed UB budget checks.
 //   2. Multi-pass chunked binning removing the v0.4.0 kMaxBinnedTiles = 8192
@@ -391,10 +391,10 @@ inline Result build_plan(
                     ft.th = std::min<int32_t>(kTileInterior, lh - ty * kTileInterior);
 
                     if (tx > 0) ft.left_tile = m.fine_tile_base + ty * m.ntx + (tx - 1);
-                    else if (boundary == v04::kWrap && m.ntx > 1) ft.left_tile = m.fine_tile_base + ty * m.ntx + (m.ntx - 1);
+                    else if (boundary == v04::kWrap) ft.left_tile = m.fine_tile_base + ty * m.ntx + (m.ntx - 1);
 
                     if (ty > 0) ft.top_tile = m.fine_tile_base + (ty - 1) * m.ntx + tx;
-                    else if (boundary == v04::kWrap && m.nty > 1) ft.top_tile = m.fine_tile_base + (m.nty - 1) * m.ntx + tx;
+                    else if (boundary == v04::kWrap) ft.top_tile = m.fine_tile_base + (m.nty - 1) * m.ntx + tx;
 
                     if (ft.left_tile >= 0 && ft.top_tile >= 0) {
                         const int32_t lx = (tx > 0) ? (tx - 1) : (m.ntx - 1);

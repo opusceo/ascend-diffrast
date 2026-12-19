@@ -12,11 +12,11 @@ This guide provides a 1:1 operator mapping, layout conventions, `HybridAutopilot
 |---|---|---|
 | `glctx = dr.RasterizeCudaContext()` | *(Not required)* | Stateless ops; for `v0.4.0` static reuse use `dr.create_trilinear_plan_cache(...)` |
 | `rast, rast_db = dr.rasterize(glctx, pos, tri, res)` | `rast = dr.rasterize(pos, tri, (H, W))` | Returns SoA `[4, H*W]` FP32; `rast[3]` is 1-based `tri_id` (`0` = background) |
-| `out, out_da = dr.interpolate(attr, rast, tri, rast_db=...)` | `out = dr.interpolate(attr, rast, tri, (H, W))` | Returns SoA `[C, H*W]`; slice `uv_soa = out[:2].contiguous()` |
+| `out, out_da = dr.interpolate(attr, rast, tri, rast_db=...)` | `out = dr.interpolate(attr, rast, tri, (H, W))` | Returns SoA `[3, H*W]`; slice `uv_soa = out[:2].contiguous()` |
 | `dr.texture(tex, uv, filter_mode='linear', boundary_mode=...)` | `dr.texture(tex_soa, uv_soa, rast, boundary_mode="wrap"\|"clamp")` | Bilinear SoA `[3, H, W]` |
-| `dr.texture(tex, uv, uv_da=..., filter_mode='linear-mipmap-linear')` | `dr.trilinear_texture(tex_soa, uv_soa, rast, lod=..., uv_da=..., boundary_mode=..., backend="v04", plan_cache=..., frozen_geometry=...)` | Native area-weighted NPOT mipmap + trilinear filtering (`v0.3.0` / `v0.4.0`) |
+| `dr.texture(tex, uv, uv_da=..., filter_mode='linear-mipmap-linear')` | `dr.trilinear_texture(tex_soa, uv_soa, rast, lod=..., boundary_mode=..., backend="v04", plan_cache=..., frozen_geometry=...)` | Native area-weighted NPOT mipmap + trilinear filtering (`v0.3.0` / `v0.4.0`) |
 | *(Manual barycentric + texture)* | `dr.interpolate_trilinear(tex_soa, vertex_uv, rast, tri, lod=..., boundary_mode=..., backend="v03"\|"v04", plan_cache=..., frozen_geometry=...)` | Fused barycentric interpolation + explicit-LOD trilinear sampling; the default remains `v03` |
-| `dr.antialias(color, rast, pos, tri)` | `dr.antialias(img_soa, rast, pos, tri, (H, W))` | Sparse silhouette antialiasing (`SparseAA`), zero GM atomics |
+| `dr.antialias(color, rast, pos, tri)` | `dr.antialias(img_soa, rast, pos, tri, (H, W))` | Dense by default. Select sparse AA with `inplace_delta=True` |
 | Manual `torch.cuda.CUDAGraph` | `step = dr.hybrid_autopilot(loss_fn, optimizer, warmup=3, plan_cache=cache)` | Captures `forward + loss + backward` in `NPUGraph`; v0.4 passes the cache lease and releases with `step.release()` |
 
 ---
@@ -45,7 +45,7 @@ This guide provides a 1:1 operator mapping, layout conventions, `HybridAutopilot
 
 ## 3. Enabling `v0.4.0` Acceleration & `frozen_geometry`
 
-By default, `dr.get_trilinear_backend()` returns `"v03"` for strict backward compatibility. Switch to `v0.4.0` (Shared Postman + `33×33` Tile-Swizzled + `80 KB` UB Mode B) either per call or globally:
+The default is v03. Select v04 explicitly for versioned caches.
 
 ```python
 import torch, torch_npu
@@ -78,7 +78,7 @@ def loss_fn():
 ```
 
 - **First forward** populates the Shared Postman CSR and `(u, v, lod)` payload inside `cache`.
-- **Subsequent forwards & backwards** skip Postman sorting completely (`0.000 ms` sorting overhead, up to **`7.08×`** vs `v0.3.0` on `512²×8` on Ascend 910C).
+- Static geometry can reuse v04 sorting results.
 - **Versioned invalidation:** `cache` binds the identity and PyTorch version of `uv`, one-based `tri_id`, and `lod`/`uv_da`. Replacing or in-place updating any of them rebuilds the CSR instead of reusing stale geometry, even when `frozen_geometry=True`. Unversioned inference tensors fail closed and rebuild. A raw device write that bypasses PyTorch version counters still requires an explicit `cache.invalidate()`.
 - **Dynamic geometry:** Use `frozen_geometry=False` when changing geometry every step; forward and backward still share the CSR within that step. Backward always repacks the current mipmap pyramid, so texture-only updates can reuse CSR safely.
 - **Concurrent streams and threads:** Host cache state and derived Python geometry are locked. Calls on one stream remain asynchronous and ordered by that stream. A non-capture call from another stream explicitly synchronizes the previous stream before reusing the single mutable workspace, so concurrent callers cannot observe a partially overwritten CSR or packed texture buffer. This serializes cross-stream cache use; same-stream use keeps normal stream ordering.
@@ -102,7 +102,7 @@ finally:
     step.release()  # unload graph and return cache ownership
 ```
 
-All `v0.4.0` kernels use **100% static buffer shapes**, **zero GM atomics**, and **zero `.item()` host synchronizations**, so `NPUGraph` captures the entire `forward + loss + backward` cleanly while `Adam`/`SGD` updates run in eager mode (`7.00×` speedup at `0.0` numerical discrepancy on Ascend 910C).
+Only capture validated v04 configurations.
 
 ---
 
@@ -111,5 +111,11 @@ All `v0.4.0` kernels use **100% static buffer shapes**, **zero GM atomics**, and
 1. **Environment:** Always `source "${ASCEND_HOME_PATH}/set_env.sh"` (CANN 9.0.0) before importing `torch_npu` and `ascend_diffrast`.
 2. **Contiguity:** Keep `tex_soa`, `uv_soa`, `rast`, and `lod` `.contiguous()` on the same `npu:0` device; non-contiguous slices trigger extra copies.
 3. **Avoid `.item()` inside `loss_fn`:** Calling `.item()` or `.cpu()` inside `loss_fn` breaks `NPUGraph` capture in `hybrid_autopilot`. Read `loss.item()` only outside `step()`.
-4. **Texture memory layout:** `v0.4.0` uses ~`1.7×` workspace HBM compared to `v0.3.0` (`~414 MB` vs `~243 MB` allocated on `512²×8`) for its static CSR and `33×33` swizzled buffers in exchange for **`6.12×`–`7.08×`** faster execution.
-5. **Deforming geometry:** Pair `dr.rasterize` + `dr.interpolate` + `dr.antialias` (`SparseAA`) with `frozen_geometry=False`; eager forward/backward still share CSR within each step. A captured v0.4 graph is tied to one frozen geometry binding and must be unloaded/recaptured when geometry changes.
+4. Account for cache and scratch memory in your HBM budget.
+5. Disable frozen_geometry for deforming meshes and recapture graphs when geometry changes.
+
+---
+
+## 6. Upgrading from 0.6
+
+Move from Python 3.10 to 3.11 or newer. Rebuild the extension, verify dr.NATIVE_EXTENSION_AVAILABLE and run the strict preflight. The default is still v03. Rerun fits sensitive to NPOT clamping and wrap seams. Use trilinear_texture with explicit v05 for general channels. Calls to unsupported packed v05 paths now raise an error. Do not capture v05 graphs or reuse a fused workspace before backward. Check the [launch limits](INSTALL.md) before upgrading. MultiViewPBRBaker.adjoint_only requires adjoint initialization and returns a detached atlas.

@@ -4,21 +4,25 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ascend_diffrast"
-version = "0.6.0"
+version = "0.7.0"
 description = "Pure Ascend C AI Vector SIMD differentiable rasterization and trilinear mipmap engine for Ascend 910C + torch_npu"
 readme = "README.md"
 license = {text = "Apache-2.0"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
+dependencies = ["torch==2.7.1", "torch-npu==2.7.1.post4"]
 authors = [{ name = "Erik Hošek" }]
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: C++",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
+
+[project.optional-dependencies]
+baking = ["numpy", "Pillow", "trimesh"]
+test = ["pytest", "numpy"]
 
 [tool.setuptools]
 package-dir = {"" = "python"}

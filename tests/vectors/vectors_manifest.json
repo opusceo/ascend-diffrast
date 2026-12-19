@@ -1,0 +1,71 @@
+{
+ "schema": "mipmap-test-vectors/1",
+ "sha256": "d5cef04ac6afe0824dd2823a260981a72ca345cd7fa8b82489e0d3cc8551245a",
+ "vectors": [
+  {
+   "file": "pot4_wrap_fractional.json",
+   "name": "pot4_wrap_fractional",
+   "sha256": "3f75d9dd06e0e86eee49e778af9ae62c4878de08300ae87d7d874d0a16aa8265"
+  },
+  {
+   "file": "pot8_clamp_integer.json",
+   "name": "pot8_clamp_integer",
+   "sha256": "2536677792400b9cb7e6c1f9a626246d91abd772c4c3b6673d40f49e4c39f418"
+  },
+  {
+   "file": "npot35_wrap_zero_lod.json",
+   "name": "npot35_wrap_zero_lod",
+   "sha256": "0f55b1bc2b48a9dff90d2fc6d899656eef3ce7b684c586308d27d710d410c5b8"
+  },
+  {
+   "file": "npot79_clamp_negative_lod.json",
+   "name": "npot79_clamp_negative_lod",
+   "sha256": "82ef7e5eeca27edb471b25d4d9a9114a5dc50ad01cab8cc13fa55950ab7efde1"
+  },
+  {
+   "file": "npot79_wrap_saturated_lod.json",
+   "name": "npot79_wrap_saturated_lod",
+   "sha256": "359cac2a27c74dc870f7627bcdf011515e85657adfdacfe6a35c1a9da3feace6"
+  },
+  {
+   "file": "row_1x8_wrap.json",
+   "name": "row_1x8_wrap",
+   "sha256": "e4aeaeb3be482728f5f2bd1fa31aef6b6507e56e9a047ec91eba6be1bd8eec41"
+  },
+  {
+   "file": "column_8x1_clamp.json",
+   "name": "column_8x1_clamp",
+   "sha256": "b7629c023400db98684a88fc2436cd9f0d06a7fd721695677debae8cd96b0d38"
+  },
+  {
+   "file": "npot35_empty_coverage.json",
+   "name": "npot35_empty_coverage",
+   "sha256": "5480c6b807ca452adbd55bb7b36f8cdb47b5a8c733cef8320253b6ec0a6b178f"
+  },
+  {
+   "file": "pot4_wrap_inference.json",
+   "name": "pot4_wrap_inference",
+   "sha256": "63276ee3cdce2c0715bb009639e201b5238d965c7729e00fc6c07241b36f8840"
+  },
+  {
+   "file": "pot8_wrap_border.json",
+   "name": "pot8_wrap_border",
+   "sha256": "d8f9e4f6a2063cec70e993f20f0512814d22e99092468803ec2003ad5834134e"
+  },
+  {
+   "file": "pot8_clamp_outside.json",
+   "name": "pot8_clamp_outside",
+   "sha256": "b4b2d12d1af39709c46297c5a831f499d179e5b57c442fc3460965f1f1c7b86a"
+  },
+  {
+   "file": "pot8_single_texel_conflicts.json",
+   "name": "pot8_single_texel_conflicts",
+   "sha256": "7fd336b1ce403de249d3711f2939dfb7c0e2109fe2b801b921e3e3037940e3a4"
+  },
+  {
+   "file": "npot1517_mixed.json",
+   "name": "npot1517_mixed",
+   "sha256": "c4f45410cccd6d675320a2a2c61528ec14f203868317d74402a1fd2f1729cd2d"
+  }
+ ]
+}

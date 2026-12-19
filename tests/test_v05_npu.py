@@ -1,4 +1,4 @@
-"""Live NPU validation suite for ascend-diffrast v0.5.0 on Ascend 910C.
+"""Live NPU validation suite for ascend-diffrast v0.5.0 (Step 3 target on Ascend 910C).
 
 Covers:
   1. General C-channel mipmap pyramid + trilinear_texture (C in {1, 3, 4, 8, 16})
@@ -15,7 +15,7 @@ import unittest
 import torch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "python"))
+sys.path.append(os.path.join(ROOT, "python"))
 
 import ascend_diffrast as dr
 
@@ -73,7 +73,7 @@ class V05NpuTests(unittest.TestCase):
         out.sum().backward()
         self.assertEqual(int(torch.isnan(tex.grad).sum() + torch.isinf(tex.grad).sum()), 0)
 
-    def test_interpolate_bwd_above_32_tris_and_70596_tri_mesh(self):
+    def test_interpolate_bwd_above_32_tris_and_robot_70596(self):
         dev = _require_npu()
         for num_tris in (33, 257, 70596):
             h, w = 256, 256

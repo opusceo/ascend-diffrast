@@ -1,6 +1,6 @@
 // Host-side planning for ascend-diffrast v0.4.0 trilinear mipmap sampling.
 //
-// Three-pillar architecture + CSR payload packing & split-tile extensions:
+// Three-pillar architecture + Wave 4 CSR payload & split-tile extensions:
 //   Pillar 1 (Shared Postman): Single tile-centric CSR sorting of covered pixels
 //     into 32x32 fine anchor tiles (max 2 entries/pixel) shared between Forward
 //     and Backward, packing (u, v, lod) in CSR order via 32B WC bursts, plus
@@ -12,7 +12,7 @@
 //   Pillar 3 (Temporal Plan Reuse): Explicit TemporalPlanDescriptor handle for
 //     RenderWorkspace with 100% static buffer shapes for NPUGraph capture.
 //
-// Contract (compatible with v0.3.0 research/MIPMAP_NATIVE_SPEC.md):
+// Mipmap sampling contract:
 //   * base texture is planar SoA [3, H, W] FP32
 //   * level sizes are ceil(H/2), ceil(W/2) down to 1x1
 //   * planar pyramid levels are aligned to 512 bytes (128 FP32 elements)

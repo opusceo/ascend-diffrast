@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import torch
 
-from . import _ascend_diffrast_c as _C
-from . import _pack_triangles, _screen_grad_to_clip_grad
+from . import _C, NATIVE_EXTENSION_AVAILABLE, _pack_triangles, _screen_grad_to_clip_grad
 
-RenderWorkspace = _C.RenderWorkspace
+if NATIVE_EXTENSION_AVAILABLE:
+    RenderWorkspace = _C.RenderWorkspace
+else:
+    class RenderWorkspace:
+        """Placeholder that fails loudly when used without the native extension."""
+
+        def __init__(self, *args, **kwargs):
+            _C.RenderWorkspace
 
 
 def _pack_tri_attr(attr: torch.Tensor, tri_i64: torch.Tensor) -> torch.Tensor:
@@ -34,6 +40,7 @@ class FusedRenderFunction(torch.autograd.Function):
         tri_params = _pack_triangles(pos.detach(), tri_i64, ws.H, ws.W)
         tri_attr = _pack_tri_attr(attr.detach(), tri_i64)
         img_aa_soa = _C.fused_render_fwd(ws, tri_params, tri_attr, enable_cull)
+        ctx.generation = ws.generation
         ctx.ws = ws
         ctx.save_for_backward(pos, attr, tri_i64, tri_params, tri_attr)
         return img_aa_soa
@@ -41,6 +48,8 @@ class FusedRenderFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out_soa: torch.Tensor):
         ws = ctx.ws
+        if ws.generation != ctx.generation:
+            raise RuntimeError("RenderWorkspace reused before backward")
         pos, attr, tri_i64, tri_params, tri_attr = ctx.saved_tensors
         d_tri_screen, d_tri_attr = _C.fused_render_bwd(
             ws, grad_out_soa.contiguous(), tri_params, tri_attr

@@ -457,6 +457,26 @@ static inline void* current_npu_stream(const torch::Tensor& t) {
     return current_npu_stream(t.device().index());
 }
 
+// Keep legacy SIMD DMA and signed device offsets inside their allocations.
+static int64_t checked_pixels(uint32_t h, uint32_t w, uint32_t blocks, const torch::Tensor& packed) {
+    const uint64_t n = uint64_t(h) * w;
+    TORCH_CHECK(n > 0 && n <= 0x1fffffff && n % 64 == 0,
+                "H*W must be positive, fit four planes and be divisible by 64");
+    TORCH_CHECK(blocks >= 1 && blocks <= 32, "block_dim must be in [1,32]");
+    TORCH_CHECK(packed.dim() == 2 && packed.size(1) == 16 &&
+                packed.size(0) > 0 && packed.size(0) <= 0xffffff,
+                "Expected nonempty [T,16] with FP32-exact triangle ids");
+    return static_cast<int64_t>(n);
+}
+
+static void check_plane(const torch::Tensor& tensor, const torch::Tensor& packed,
+                        int64_t planes, int64_t pixels) {
+    TORCH_CHECK(tensor.device() == packed.device() &&
+                ((planes == 1 && tensor.dim() == 1 && tensor.size(0) == pixels) ||
+                 (tensor.dim() == 2 && tensor.size(0) == planes && tensor.size(1) == pixels)),
+                "Device or image dimensions do not match the launch");
+}
+
 static torch::Tensor py_rasterize_fwd(
     const torch::Tensor& triParams,
     const torch::Tensor& gx,
@@ -469,6 +489,9 @@ static torch::Tensor py_rasterize_fwd(
     check_npu_fp32(gx, "gx");
     check_npu_fp32(gy, "gy");
     TORCH_CHECK(triParams.dim() == 2 && triParams.size(1) == 16, "triParams must have shape [T, 16]");
+    const auto pixels = checked_pixels(H, W, blockDim, triParams);
+    check_plane(gx, triParams, 1, pixels);
+    check_plane(gy, triParams, 1, pixels);
     uint32_t numTris = static_cast<uint32_t>(triParams.size(0));
     int64_t nPix = static_cast<int64_t>(H) * static_cast<int64_t>(W);
 
@@ -494,6 +517,12 @@ static torch::Tensor py_rasterize_bwd(
     check_npu_fp32(gy, "gy");
     check_npu_fp32(rastSoA, "rastSoA");
     check_npu_fp32(dRastUV, "dRastUV");
+    const auto pixels = checked_pixels(H, W, blockDim, triParams);
+    check_plane(gx, triParams, 1, pixels);
+    check_plane(gy, triParams, 1, pixels);
+    check_plane(rastSoA, triParams, 4, pixels);
+    check_plane(dRastUV, triParams, 2, pixels);
+    TORCH_CHECK(triParams.size(0) <= 32, "This kernel supports at most 32 triangles");
     uint32_t numTris = static_cast<uint32_t>(triParams.size(0));
 
     auto partial = torch::zeros({static_cast<int64_t>(blockDim), static_cast<int64_t>(numTris), 16}, triParams.options());
@@ -513,6 +542,8 @@ static torch::Tensor py_interpolate_fwd(
     check_npu_fp32(rastSoA, "rastSoA");
     check_npu_fp32(triAttr, "triAttr");
     TORCH_CHECK(triAttr.dim() == 2 && triAttr.size(1) == 16, "triAttr must have shape [T, 16]");
+    const auto pixels = checked_pixels(H, W, blockDim, triAttr);
+    check_plane(rastSoA, triAttr, 4, pixels);
     uint32_t numTris = static_cast<uint32_t>(triAttr.size(0));
     int64_t nPix = static_cast<int64_t>(H) * static_cast<int64_t>(W);
 
@@ -532,6 +563,9 @@ static std::tuple<torch::Tensor, torch::Tensor> py_interpolate_bwd(
     check_npu_fp32(rastSoA, "rastSoA");
     check_npu_fp32(dImgSoA, "dImgSoA");
     check_npu_fp32(triAttr, "triAttr");
+    const auto pixels = checked_pixels(H, W, blockDim, triAttr);
+    check_plane(rastSoA, triAttr, 4, pixels);
+    check_plane(dImgSoA, triAttr, 3, pixels);
     uint32_t numTris = static_cast<uint32_t>(triAttr.size(0));
     int64_t nPix = static_cast<int64_t>(H) * static_cast<int64_t>(W);
 
@@ -578,6 +612,11 @@ static torch::Tensor py_antialias_fwd(
     check_npu_fp32(imgSoA, "imgSoA");
     check_npu_fp32(rastSoA, "rastSoA");
     check_npu_fp32(triParams, "triParams");
+    const auto pixels = checked_pixels(H, W, blockDim, triParams);
+    check_plane(imgSoA, triParams, 3, pixels);
+    check_plane(rastSoA, triParams, 4, pixels);
+    TORCH_CHECK(triParams.size(0) <= 32, "This kernel supports at most 32 triangles");
+    TORCH_CHECK(W <= 1024 && W % 64 == 0, "Dense AA needs width <=1024 divisible by 64");
     uint32_t numTris = static_cast<uint32_t>(triParams.size(0));
     int64_t nPix = static_cast<int64_t>(H) * static_cast<int64_t>(W);
 
@@ -599,6 +638,12 @@ static std::tuple<torch::Tensor, torch::Tensor> py_antialias_bwd(
     check_npu_fp32(imgSoA, "imgSoA");
     check_npu_fp32(rastSoA, "rastSoA");
     check_npu_fp32(triParams, "triParams");
+    const auto pixels = checked_pixels(H, W, blockDim, triParams);
+    check_plane(imgSoA, triParams, 3, pixels);
+    check_plane(rastSoA, triParams, 4, pixels);
+    check_plane(dOutSoA, triParams, 3, pixels);
+    TORCH_CHECK(triParams.size(0) <= 32, "This kernel supports at most 32 triangles");
+    TORCH_CHECK(W <= 1024 && W % 64 == 0, "Dense AA needs width <=1024 divisible by 64");
     uint32_t numTris = static_cast<uint32_t>(triParams.size(0));
     int64_t nPix = static_cast<int64_t>(H) * static_cast<int64_t>(W);
 
@@ -622,8 +667,15 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> py
     check_npu_fp32(imgSoA, "imgSoA");
     check_npu_fp32(rastSoA, "rastSoA");
     check_npu_fp32(triParams, "triParams");
+    const auto pixels = checked_pixels(H, W, blockDim, triParams);
+    check_plane(imgSoA, triParams, 3, pixels);
+    check_plane(rastSoA, triParams, 4, pixels);
+    TORCH_CHECK(blockDim == 32 && triParams.size(0) <= 0x3fffff, "Sparse AA launch limits");
     uint32_t numTris = static_cast<uint32_t>(triParams.size(0));
-    int32_t max_edges = std::max<int32_t>(256, maxEdgesPerCore);
+    const int64_t tiles = int64_t((H + 15) / 16) * ((W + 15) / 16);
+    const int64_t capacity = std::max<int64_t>(maxEdgesPerCore, ((tiles + 31) / 32) * 512);
+    TORCH_CHECK(capacity <= 0x7fffff, "Sparse AA edge offsets exceed int32");
+    const int32_t max_edges = static_cast<int32_t>(capacity);
 
     auto i32_opts = torch::TensorOptions().dtype(torch::kInt32).device(imgSoA.device());
     auto active_edges = torch::empty({static_cast<int64_t>(blockDim), max_edges, 8}, i32_opts);
@@ -652,6 +704,15 @@ static std::tuple<torch::Tensor, torch::Tensor> py_antialias_sparse_delta_bwd(
     check_npu_fp32(dOutSoAInplace, "dOutSoAInplace");
     check_npu_fp32(triParams, "triParams");
     check_npu_fp32(deltaBuf, "deltaBuf");
+    const auto pixels = checked_pixels(H, W, blockDim, triParams);
+    check_plane(dOutSoAInplace, triParams, 3, pixels);
+    TORCH_CHECK(blockDim == 32 && triParams.size(0) <= 0x3fffff, "Sparse AA launch limits");
+    TORCH_CHECK(activeEdges.device() == triParams.device() && coreCounts.device() == triParams.device() &&
+                deltaBuf.device() == triParams.device() && activeEdges.scalar_type() == torch::kInt32 &&
+                coreCounts.scalar_type() == torch::kInt32 && activeEdges.is_contiguous() && coreCounts.is_contiguous() &&
+                activeEdges.dim() == 3 && activeEdges.size(0) == 32 && activeEdges.size(2) == 8 &&
+                activeEdges.size(1) >= 256 && activeEdges.size(1) <= 0x7fffff &&
+                deltaBuf.sizes() == activeEdges.sizes() && coreCounts.numel() == 512, "Malformed sparse AA state");
     uint32_t numTris = static_cast<uint32_t>(triParams.size(0));
     int32_t max_edges = static_cast<int32_t>(activeEdges.size(1));
     auto partialTri = torch::zeros({static_cast<int64_t>(blockDim), static_cast<int64_t>(numTris), 16}, dOutSoAInplace.options());
@@ -679,6 +740,12 @@ static torch::Tensor py_texture_fwd(
                 "triId must be contiguous int32 on NPU");
     TORCH_CHECK(texSoA.dim() == 3 && texSoA.size(0) == 3, "texSoA must have shape [3, Th, Tw]");
     TORCH_CHECK(uvSoA.dim() == 2 && uvSoA.size(0) == 2, "uvSoA must have shape [2, N]");
+    TORCH_CHECK(blockDim == 32 && texSoA.dim() == 3 && texSoA.size(0) == 3 &&
+                texSoA.numel() > 0 && texSoA.numel() <= 0x7fffffff &&
+                uvSoA.device() == texSoA.device() && triId.device() == texSoA.device() &&
+                uvSoA.dim() == 2 && uvSoA.size(0) == 2 && uvSoA.size(1) > 0 &&
+                uvSoA.size(1) <= 0x1fffffff && uvSoA.size(1) % 8 == 0 &&
+                triId.numel() == uvSoA.size(1), "Invalid bilinear launch or unaligned sample count");
     int32_t Th = static_cast<int32_t>(texSoA.size(1));
     int32_t Tw = static_cast<int32_t>(texSoA.size(2));
     int32_t N = static_cast<int32_t>(uvSoA.size(1));
@@ -706,6 +773,13 @@ static std::tuple<torch::Tensor, torch::Tensor> py_texture_bwd(
     TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
                 triId.is_contiguous() && triId.scalar_type() == torch::kInt32,
                 "triId must be contiguous int32 on NPU");
+    TORCH_CHECK(blockDim == 32 && texSoA.dim() == 3 && texSoA.size(0) == 3 &&
+                texSoA.numel() > 0 && texSoA.numel() <= 0x7fffffff &&
+                uvSoA.device() == texSoA.device() && triId.device() == texSoA.device() &&
+                uvSoA.dim() == 2 && uvSoA.size(0) == 2 && uvSoA.size(1) > 0 &&
+                uvSoA.size(1) <= 0x1fffffff && uvSoA.size(1) % 8 == 0 &&
+                triId.numel() == uvSoA.size(1), "Invalid bilinear launch or unaligned sample count");
+    check_plane(dOutSoA, texSoA, 3, uvSoA.size(1));
     int32_t Th = static_cast<int32_t>(texSoA.size(1));
     int32_t Tw = static_cast<int32_t>(texSoA.size(2));
     int32_t N = static_cast<int32_t>(uvSoA.size(1));
@@ -1380,6 +1454,9 @@ static torch::Tensor py_trilinear_forward(
     TORCH_CHECK(pyramid.dim() == 1 && pyramid.size(0) == tplan.pyramid_elements,
                 "pyramid length must match packed pyramid size ", tplan.pyramid_elements);
 
+    TORCH_CHECK(uv.device() == pyramid.device() && triId.device() == pyramid.device() &&
+                (!lodOpt || lodOpt->device() == pyramid.device()) &&
+                (!uvDaOpt || uvDaOpt->device() == pyramid.device()), "Sampling device mismatch");
     auto lod_tuple = resolve_lod_on_npu(lodOpt, uvDaOpt, H, W, N);
     auto lod = std::get<0>(lod_tuple);
 
@@ -1441,6 +1518,7 @@ py_trilinear_backward(
     check_npu_fp32(pyramid, "pyramid");
     check_npu_fp32(uv, "uv");
     check_npu_fp32(gradOut, "gradOut");
+    TORCH_CHECK(gradOut.device() == pyramid.device(), "Gradient device mismatch");
     TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
                 triId.is_contiguous() && triId.scalar_type() == torch::kInt32,
                 "triId must be contiguous int32 on NPU");
@@ -1458,6 +1536,9 @@ py_trilinear_backward(
     TORCH_CHECK(pyramid.dim() == 1 && pyramid.size(0) == tplan.pyramid_elements,
                 "pyramid length must match packed pyramid size ", tplan.pyramid_elements);
 
+    TORCH_CHECK(uv.device() == pyramid.device() && triId.device() == pyramid.device() &&
+                (!lodOpt || lodOpt->device() == pyramid.device()) &&
+                (!uvDaOpt || uvDaOpt->device() == pyramid.device()), "Sampling device mismatch");
     auto lod_tuple = resolve_lod_on_npu(lodOpt, uvDaOpt, H, W, N);
     auto lod = std::get<0>(lod_tuple);
     auto rx2 = std::get<1>(lod_tuple);
@@ -1572,6 +1653,9 @@ static std::tuple<torch::Tensor, std::shared_ptr<TrilinearV04PlanCache>> py_tril
     TORCH_CHECK(pyramid.dim() == 1 && pyramid.size(0) == vplan.pyramid_elements,
                 "pyramid length must match packed pyramid size ", vplan.pyramid_elements);
 
+    TORCH_CHECK(uv.device() == pyramid.device() && triId.device() == pyramid.device() &&
+                (!lodOpt || lodOpt->device() == pyramid.device()) &&
+                (!uvDaOpt || uvDaOpt->device() == pyramid.device()), "Sampling device mismatch");
     auto lod_tuple = resolve_lod_on_npu(lodOpt, uvDaOpt, H, W, N);
     auto lod = std::get<0>(lod_tuple);
 
@@ -1658,6 +1742,7 @@ py_trilinear_v04_backward(
     check_npu_fp32(pyramid, "pyramid");
     check_npu_fp32(uv, "uv");
     check_npu_fp32(gradOut, "gradOut");
+    TORCH_CHECK(gradOut.device() == pyramid.device(), "Gradient device mismatch");
     TORCH_CHECK(triId.device().type() == c10::DeviceType::PrivateUse1 &&
                 triId.is_contiguous() && triId.scalar_type() == torch::kInt32,
                 "triId must be contiguous int32 on NPU");
@@ -1685,6 +1770,9 @@ py_trilinear_v04_backward(
     TORCH_CHECK(pyramid.dim() == 1 && pyramid.size(0) == vplan.pyramid_elements,
                 "pyramid length must match packed pyramid size ", vplan.pyramid_elements);
 
+    TORCH_CHECK(uv.device() == pyramid.device() && triId.device() == pyramid.device() &&
+                (!lodOpt || lodOpt->device() == pyramid.device()) &&
+                (!uvDaOpt || uvDaOpt->device() == pyramid.device()), "Sampling device mismatch");
     auto lod_tuple = resolve_lod_on_npu(lodOpt, uvDaOpt, H, W, N);
     auto lod = std::get<0>(lod_tuple);
     auto rx2 = std::get<1>(lod_tuple);
@@ -2003,19 +2091,26 @@ static torch::Tensor py_trilinear_v05_forward(
     TORCH_CHECK(pyramid.size(0) == cache->plan.pyramid_elements,
                 "pyramid length must match ", cache->plan.pyramid_elements);
 
+    TORCH_CHECK(cache->device == pyramid.device() && cache->coarse_budget_bytes == coarseBudgetBytes &&
+                uv.device() == pyramid.device() && triId.device() == pyramid.device() &&
+                (!lodOpt || lodOpt->device() == pyramid.device()) &&
+                (!uvDaOpt || uvDaOpt->device() == pyramid.device()) &&
+                pyramid.dim() == 1 && pyramid.numel() == cache->plan.pyramid_elements,
+                "v05 device, budget or pyramid mismatch");
     auto [lod, rx2, ry2] = resolve_lod_on_npu(lodOpt, uvDaOpt, H, W, N);
     auto tri_f = triId.to(torch::kFloat32);
     auto out = torch::empty({channels, N}, pyramid.options());
     void* stream = current_npu_stream(pyramid);
     const uint64_t stream_id = reinterpret_cast<uint64_t>(stream);
     const bool capturing = (captureLease != 0);
-    const bool run_postman = !frozenGeometry || !cache->is_valid();
+    // Raw caller-owned caches do not carry trusted UV/LOD version information.
+    const bool run_postman = true;
     if (capturing) {
         TORCH_CHECK(cache->graph_owned && cache->graph_lease_token == captureLease,
                     "TRILINEAR_V05_GRAPH_OWNERSHIP: plan_cache not claimed for capture");
     }
     if (!capturing && cache->has_last_stream && cache->last_stream_id != stream_id) {
-        c10_npu::getCurrentNPUStream(pyramid.device().index()).synchronize();
+        TORCH_CHECK(false, "v05 plan cannot cross NPU streams");
     }
 
     if (blockDim < 32 && run_postman) {
@@ -2072,6 +2167,18 @@ static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> py
     TORCH_CHECK(cache != nullptr && cache->is_valid(),
                 "TRILINEAR_V05_CACHE_INVALID: forward must populate cache before backward");
 
+    TORCH_CHECK(cache->device == pyramid.device() && cache->coarse_budget_bytes == coarseBudgetBytes &&
+                uv.device() == pyramid.device() && triId.device() == pyramid.device() &&
+                (!lodOpt || lodOpt->device() == pyramid.device()) &&
+                (!uvDaOpt || uvDaOpt->device() == pyramid.device()) &&
+                pyramid.dim() == 1 && pyramid.numel() == cache->plan.pyramid_elements,
+                "v05 device, budget or pyramid mismatch");
+    TORCH_CHECK(uv.dim() == 2 && uv.size(0) == 2 && triId.dim() == 1 && triId.numel() == N &&
+                gradOut.device() == pyramid.device() && blockDim >= 1 && blockDim <= 32 &&
+                cache->H == H && cache->W == W && cache->N == N && cache->channels == channels &&
+                cache->boundary == boundaryMode && cache->has_last_stream &&
+                cache->last_stream_id == reinterpret_cast<uint64_t>(current_npu_stream(pyramid)),
+                "v05 backward state, stream or shape mismatch");
     auto [lod, rx2, ry2] = resolve_lod_on_npu(lodOpt, uvDaOpt, H, W, N);
     auto tri_f = triId.to(torch::kFloat32);
     const auto& p = cache->plan;
@@ -2258,6 +2365,7 @@ PYBIND11_MODULE(_ascend_diffrast_c, m) {
              py::arg("H"), py::arg("W"), py::arg("num_tris"), py::arg("block_dim"), py::arg("device"))
         .def(py::init<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, torch::Device>(),
              py::arg("B"), py::arg("H"), py::arg("W"), py::arg("num_tris"), py::arg("block_dim"), py::arg("device"))
+        .def_readonly("generation", &RenderWorkspace::generation)
         .def_readonly("B", &RenderWorkspace::B)
         .def_readonly("H", &RenderWorkspace::H)
         .def_readonly("W", &RenderWorkspace::W)

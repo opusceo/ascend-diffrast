@@ -1,4 +1,4 @@
-"""Multi-view PBR texture baking utilities for ascend-diffrast v0.6.0.
+"""Multi-view PBR texture baking utilities for ascend-diffrast v0.7.0.
 
 Implements three modern baking primitives on top of v0.5.0 NPU operators:
 1. 1-Pass Adjoint Warm-Start (exact linear adjoint A^T via trilinear backward)
@@ -734,6 +734,43 @@ class MultiViewPBRBaker:
         self.storage_dtype = storage_dtype
         self.use_vector_adam_for_normals = bool(use_vector_adam_for_normals)
 
+    def _adjoint_init(self, geom, target_img, active_backend, active_dtype):
+        t_init, cov_mask = adjoint_warm_start(
+            target_img,
+            geom.view_weights,
+            self.atlas_shape,
+            geom.uv_soa,
+            geom.rast_soa,
+            lod=geom.lod,
+            uv_da=geom.uv_da,
+            boundary_mode=geom.boundary_mode,
+            backend=active_backend,
+            plan_cache=geom.plan_cache,
+            frozen_geometry=True,
+            storage_dtype=active_dtype,
+        )
+        if self.pull_push:
+            t_init = pull_push_uv_pad(t_init, cov_mask)
+        return t_init, cov_mask
+
+    @torch.enable_grad()
+    def adjoint_only(self, geom: PreparedGeometry, target_img: torch.Tensor) -> torch.Tensor:
+        """Return the detached adjoint atlas without optimization or loss evaluation.
+
+        Uses the configured pull-push and storage options. The adjoint requires
+        autograd internally, so torch.inference_mode() is unsupported.
+        """
+        if self.init_mode != "adjoint":
+            raise ValueError("adjoint_only requires init_mode='adjoint'")
+        if geom.atlas_shape != self.atlas_shape or geom.channels != self.spec.channels:
+            raise ValueError("Prepared geometry does not match the baker atlas")
+        if target_img.shape != (self.spec.channels, geom.view_weights.numel()):
+            raise ValueError("Expected target_img with shape [spec.channels, N]")
+        dtype = self.storage_dtype if self.storage_dtype != "fp32" else geom.storage_dtype
+        backend = "v05" if dtype != "fp32" else geom.backend
+        atlas, _ = self._adjoint_init(geom, target_img, backend, dtype)
+        return atlas.detach()
+
     def bake(
         self,
         geom: PreparedGeometry,
@@ -750,22 +787,7 @@ class MultiViewPBRBaker:
         active_dtype = self.storage_dtype if self.storage_dtype != "fp32" else geom.storage_dtype
         active_backend = "v05" if active_dtype != "fp32" else geom.backend
         if self.init_mode == "adjoint":
-            t_init, cov_mask = adjoint_warm_start(
-                target_img,
-                geom.view_weights,
-                (ah, aw),
-                geom.uv_soa,
-                geom.rast_soa,
-                lod=geom.lod,
-                uv_da=geom.uv_da,
-                boundary_mode=geom.boundary_mode,
-                backend=active_backend,
-                plan_cache=geom.plan_cache,
-                frozen_geometry=True,
-                storage_dtype=active_dtype,
-            )
-            if self.pull_push:
-                t_init = pull_push_uv_pad(t_init, cov_mask)
+            t_init, cov_mask = self._adjoint_init(geom, target_img, active_backend, active_dtype)
         else:
             t_init = torch.full((c, ah, aw), 0.5, device=dev, dtype=target_img.dtype)
             cov_mask = torch.zeros((1, ah, aw), device=dev, dtype=target_img.dtype)

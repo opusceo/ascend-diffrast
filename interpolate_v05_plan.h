@@ -1,5 +1,5 @@
 // Host-side planning and CPU reference simulation for ascend-diffrast v0.5.0
-// dr.interpolate backward supporting numTris > 32 without GM atomics.
+// Step 1: dr.interpolate backward supporting numTris > 32 without GM atomics.
 //
 // Architecture:
 //   * Fast path (numTris <= 32): preserves existing single-kernel UB buffer.

@@ -5,7 +5,7 @@
 // buffer/overflow checks. It contains no CANN/ACL/torch dependency and never
 // executes kernels on the host.
 //
-// Contract (research/MIPMAP_NATIVE_SPEC.md):
+// Mipmap sampling contract:
 //   * base texture is planar SoA [3, H, W] FP32
 //   * level sizes are ceil(H/2), ceil(W/2) down to 1x1
 //   * each level is aligned to 512 bytes (128 FP32 elements)

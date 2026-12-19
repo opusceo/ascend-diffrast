@@ -122,6 +122,72 @@ class V06BakingOfflineTests(unittest.TestCase):
         self.assertTrue(torch.allclose(t_init[:, covered], gt_tex[:, covered], atol=1e-5))
         self.assertTrue(torch.allclose(t_init[:, ~covered], torch.zeros_like(t_init[:, ~covered])))
 
+    def test_direct_autograd_and_padding(self):
+        from ascend_diffrast import baking
+        from types import SimpleNamespace
+        geom = SimpleNamespace(channels=8, atlas_shape=(16, 16), storage_dtype="bf16", backend="v04", uv_soa=torch.zeros(2, 255),
+            rast_soa=torch.ones(4, 255), lod=None, uv_da=None, boundary_mode="wrap", plan_cache=None,
+            coarse_budget_bytes=0, view_weights=torch.ones(255))
+        target = torch.full((8, 255), 0.4)
+        def render(atlas, *args, **kwargs):
+            self.assertTrue(torch.is_grad_enabled())
+            self.assertEqual(kwargs["backend"], "v05")
+            self.assertEqual(kwargs["storage_dtype"], "bf16")
+            return atlas.flatten(1)[:, :-1]
+        spec = PBRChannelSpec.PBR_FULL
+        with patch.object(baking, "trilinear_texture", side_effect=render) as op, torch.no_grad():
+            for pad in (False, True):
+                baker = MultiViewPBRBaker(spec, (16, 16), pull_push=pad)
+                atlas = baker.adjoint_only(geom, target)
+                self.assertFalse(atlas.requires_grad)
+                torch.testing.assert_close(atlas.flatten(1)[:, :-1], target)
+                self.assertAlmostEqual(atlas[0, -1, -1].item(), 0.4 if pad else 0., places=5)
+            self.assertEqual(op.call_count, 2)
+            with self.assertRaises(ValueError):
+                baker.adjoint_only(geom, target[:3])
+            with self.assertRaises(ValueError):
+                baker.adjoint_only(geom, target[:, :-1])
+            with self.assertRaises(ValueError):
+                MultiViewPBRBaker(spec, (16, 20)).adjoint_only(geom, target)
+            with self.assertRaises(ValueError):
+                MultiViewPBRBaker(spec, (16, 16), init_mode="gray").adjoint_only(geom, target)
+
+    def test_masked_psnr(self):
+        module = importlib.util.spec_from_file_location("benchmark", os.path.join(ROOT, "examples", "pbr_bake_v06.py"))
+        bench = importlib.util.module_from_spec(module)
+        module.loader.exec_module(bench)
+        pred = torch.tensor([[0.5, 100.], [0.5, 100.]])
+        mask = torch.tensor([True, False])
+        self.assertAlmostEqual(bench._compute_psnr(pred, pred * 0, mask), 6.020599913)
+        with self.assertRaises(ValueError):
+            bench._compute_psnr(pred, pred, mask & False)
+        with self.assertRaises(ValueError):
+            bench._compute_psnr(pred * float("nan"), pred, mask)
+
+    @unittest.skipUnless(importlib.util.find_spec("trimesh") and importlib.util.find_spec("PIL"), "GLB extras")
+    def test_glb_roundtrip(self):
+        import numpy as np
+        import trimesh
+        from ascend_diffrast.baking import export_glb
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+        uv = [[0, 0], [1, 0], [0, 1]]
+        atlas = torch.tensor([1., 0., 0., 0., 0., 1., 0.25, 0.75])[:, None, None].repeat(1, 2, 3)
+        atlas[:3, 1, 2] = torch.tensor([0., 1., 0.])
+        with tempfile.TemporaryDirectory() as path:
+            filename = export_glb(vertices, [[0, 1, 2]], uv, atlas, PBRChannelSpec.PBR_FULL,
+                                  os.path.join(path, "mesh.glb"))
+            mesh = trimesh.load_mesh(filename, process=False)
+            np.testing.assert_allclose(mesh.vertices, vertices)
+            np.testing.assert_array_equal(mesh.faces, [[0, 1, 2]])
+            np.testing.assert_allclose(mesh.visual.uv, uv)
+            mat = mesh.visual.material
+            self.assertEqual(mat.baseColorTexture.getpixel((2, 1))[:3], (0, 255, 0))
+            self.assertEqual(mat.baseColorTexture.getpixel((2, 0))[:3], (255, 0, 0))
+            for tex, rgb in [(mat.baseColorTexture, (255, 0, 0)), (mat.normalTexture, (128, 128, 255)),
+                             (mat.metallicRoughnessTexture, (255, 64, 191))]:
+                self.assertEqual(tex.size, (3, 2))
+                self.assertEqual(tex.getpixel((0, 0))[:3], rgb)
+
     def test_adjoint_laplacian_non_degrading(self):
         from types import SimpleNamespace
         from ascend_diffrast import baking
@@ -136,7 +202,7 @@ class V06BakingOfflineTests(unittest.TestCase):
         init, _ = adjoint_warm_start(measured, weights, (h, w), adjoint_fn=adjoint)
         step0_mse = (init.reshape(c, -1) - target).square().mean().item()
         self.assertGreater(-10 * __import__("math").log10(step0_mse), 30)
-        geom = SimpleNamespace(storage_dtype="fp32", backend="v05", uv_soa=None,
+        geom = SimpleNamespace(channels=c, atlas_shape=(h, w), storage_dtype="fp32", backend="v05", uv_soa=None,
             rast_soa=None, lod=None, uv_da=None, boundary_mode="clamp", plan_cache=None,
             coarse_budget_bytes=0, view_weights=weights)
         def warm(*args, **kwargs):
@@ -149,7 +215,21 @@ class V06BakingOfflineTests(unittest.TestCase):
                 use_vector_adam_for_normals=vector)
             with patch.object(baking, "adjoint_warm_start", side_effect=warm), \
                  patch.object(baking, "trilinear_texture", side_effect=render):
+                with torch.no_grad(), patch.object(baking, "LaplacianTexturePyramid", side_effect=AssertionError), \
+                     patch.object(baking, "VectorAdam", side_effect=AssertionError), \
+                     patch.object(baking, "trilinear_texture", side_effect=AssertionError):
+                    direct = baker.adjoint_only(geom, target)
+                    self.assertFalse(direct.requires_grad)
+                    torch.testing.assert_close(direct, init)
+                zero, initial = baker.bake(geom, target, steps=0)
+                self.assertEqual(initial["best_step"], 0)
+                torch.testing.assert_close(zero, init)
+                self.assertAlmostEqual(initial["loss_end"], step0_mse)
                 final, stats = baker.bake(geom, target, steps=25)
+                baker.lr = 100.0
+                restored, overshoot = baker.bake(geom, target, steps=1)
+                self.assertEqual(overshoot["best_step"], 0)
+                torch.testing.assert_close(restored, zero)
             final_mse = (final.reshape(c, -1) - target).square().mean().item()
             self.assertLessEqual(final_mse, step0_mse + 1e-9)
             self.assertGreaterEqual(-10 * __import__("math").log10(max(final_mse, 1e-12)),

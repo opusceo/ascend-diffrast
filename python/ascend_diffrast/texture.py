@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from . import _ascend_diffrast_c as _C
+from . import _C
 
 
 class _TextureFn(torch.autograd.Function):

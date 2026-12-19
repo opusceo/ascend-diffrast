@@ -6,7 +6,7 @@
 //      and fail-closed overflow/limit checks).
 //   2. Exact CPU simulation of Shared Postman + 33x33 Tile-Swizzled Forward &
 //      Backward (with Halo Fold and 32-core deterministic Mode B reduction) against
-//      ALL 13 FP64 golden reference vectors in research/reference/mipmap/vectors/
+//      ALL 13 FP64 golden reference vectors in tests/vectors/
 //      across 3 coarse-budget regimes:
 //        - default 64 KB (Mode B coarse / Mode A fine)
 //        - forced 0 B (100% Mode A: every level via Shared Postman + 33x33 + Halo Fold)
@@ -17,8 +17,6 @@
 //   4. Pillar 3 Temporal Plan Reuse: reusing PostmanOutput across texture updates
 //      with bit-identical forward and backward results.
 
-#include <cstdio>
-#include <cstdlib>
 #include "../mipmap_plan.h"
 #include "../trilinear_v04_plan.h"
 
@@ -1046,14 +1044,10 @@ static void test_planner_and_ub_budgets() {
 }
 
 static void test_all_13_reference_vectors() {
-    const char* vec_env = std::getenv("ASCEND_DIFFRAST_VECTORS_DIR");
-    const std::string vec_dir = vec_env ? vec_env : "../../research/reference/mipmap/vectors";
+    const std::string vec_dir = "tests/vectors";
     const std::string manifest_txt = read_file(vec_dir + "/vectors_manifest.json");
-    if (manifest_txt.empty()) {
-        std::printf("SKIP reference vectors: %s/vectors_manifest.json not found "
-                    "(set ASCEND_DIFFRAST_VECTORS_DIR)\n", vec_dir.c_str());
-        return;
-    }
+    check(!manifest_txt.empty(), "vectors_manifest.json readable");
+    if (manifest_txt.empty()) return;
 
     JsonParser mp{manifest_txt};
     const JsonVal manifest = mp.parse();

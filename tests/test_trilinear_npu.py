@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover
     torch_npu = None
 
 
-VECTORS_DIR = pathlib.Path(__file__).resolve().parents[3] / "research" / "reference" / "mipmap" / "vectors"
+VECTORS_DIR = pathlib.Path(__file__).resolve().parent / "vectors"
 
 
 def _npu_available() -> bool:

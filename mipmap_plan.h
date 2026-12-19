@@ -5,7 +5,7 @@
 // buffer sizes. The Ascend C kernels consume the compact tables produced here;
 // they never build dense weight matrices.
 //
-// Contract (research/V03-CPU-04.md, research/MIPMAP_NATIVE_SPEC.md):
+// Mipmap sampling contract:
 //   * input is planar SoA [3, H, W] FP32
 //   * next level is [3, ceil(H/2), ceil(W/2)]
 //   * level l+1 texel j covers [j * n / m, (j + 1) * n / m) of level l

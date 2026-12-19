@@ -83,6 +83,8 @@ extern void antialias_bwd_simd_do(
     uint32_t numTris);
 
 struct RenderWorkspace {
+    uint64_t generation = 0;
+    void* owner_stream = nullptr;
     uint32_t B = 1;
     uint32_t H = 0;
     uint32_t W = 0;
@@ -107,6 +109,8 @@ struct RenderWorkspace {
         : B(b), H(h), W(w), numTris(num_tris), blockDim(block_dim) {
         TORCH_CHECK(dev.type() == c10::DeviceType::PrivateUse1, "RenderWorkspace requires an NPU device");
         TORCH_CHECK(b > 0 && h > 0 && w > 0 && num_tris > 0 && block_dim > 0, "Invalid RenderWorkspace dimensions");
+        TORCH_CHECK(b == 1 && w <= 1024 && w % 64 == 0 && uint64_t(h) * w <= 0x1fffffff &&
+                    num_tris <= 32 && block_dim <= 32, "Unsupported fused workspace dimensions");
         auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
         int64_t nPix = static_cast<int64_t>(h) * static_cast<int64_t>(w);
         int64_t batch = static_cast<int64_t>(b);
@@ -160,6 +164,9 @@ inline torch::Tensor fused_render_fwd(
 
     void* stream = c10_npu::getCurrentNPUStream(triParams.device().index()).stream(true);
 
+    TORCH_CHECK(ws.generation == 0 || ws.owner_stream == stream, "Workspace cannot cross streams");
+    ws.owner_stream = stream;
+    ++ws.generation;
     rasterize_simd_do(
         ws.blockDim, stream,
         ws_ptr_u8(triParams), ws_ptr_u8(ws.gx), ws_ptr_u8(ws.gy), ws_ptr_u8(ws.rast_soa),
@@ -175,7 +182,7 @@ inline torch::Tensor fused_render_fwd(
         ws_ptr_u8(ws.img_raw_soa), ws_ptr_u8(ws.rast_soa), ws_ptr_u8(triParams), ws_ptr_u8(ws.img_aa_soa),
         ws.H, ws.W, ws.numTris);
 
-    return ws.img_aa_soa;
+    return ws.img_aa_soa.clone();
 }
 
 inline std::tuple<torch::Tensor, torch::Tensor> fused_render_bwd(
@@ -186,12 +193,15 @@ inline std::tuple<torch::Tensor, torch::Tensor> fused_render_bwd(
     check_ws_tensor(gradOutSoA, "gradOutSoA", ws);
     check_ws_tensor(triParams, "triParams", ws);
     check_ws_tensor(triAttr, "triAttr", ws);
+    TORCH_CHECK(ws.generation != 0 && triParams.dim() == 2 && triParams.size(0) == ws.numTris &&
+                triParams.size(1) == 16 && triAttr.sizes() == triParams.sizes(), "Invalid fused backward state");
     int64_t nPix = static_cast<int64_t>(ws.H) * static_cast<int64_t>(ws.W);
     TORCH_CHECK(gradOutSoA.dim() == 2 && gradOutSoA.size(0) == 3 && gradOutSoA.size(1) == nPix,
                 "gradOutSoA shape mismatch with RenderWorkspace");
 
     aclrtStream stream = c10_npu::getCurrentNPUStream(gradOutSoA.device().index()).stream(true);
 
+    TORCH_CHECK(ws.owner_stream == stream, "Workspace cannot cross streams");
     // Zero only accumulator buffers asynchronously on the active ACL stream
     aclrtMemsetAsync(ws.d_rast_uv.data_ptr(), ws.d_rast_uv.nbytes(), 0, ws.d_rast_uv.nbytes(), stream);
     aclrtMemsetAsync(ws.partial_tri_aa.data_ptr(), ws.partial_tri_aa.nbytes(), 0, ws.partial_tri_aa.nbytes(), stream);

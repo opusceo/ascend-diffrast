@@ -1,7 +1,14 @@
 # Changelog
 
-All notable changes to `ascend-diffrast` are documented here.
-Quantitative claims cite a file in this package or the verified Ascend 910C experiment logs.
+## 0.7.0 · 2026-12-19
+
+- Added GGX direct lighting, split-sum image-based lighting and the detached adjoint atlas initializer.
+- Changed v05 boundary indexing and single-tile wrap halos. Complementary weights now use distance to the adjacent centre on bounded NPOT inputs. The earlier native texture-gradient failure is retained as a strict regression.
+- Isolated v05 forward workspaces, protected sparse upstream gradients and rejected unsafe buffer shapes, unsupported fused batches and ambiguous backend selections.
+- Python 3.11 or newer is required. Rebuild the native extension. The default sampling backend remains v03.
+- Added synthetic reference vectors, a native test inventory, an explicit source allowlist and an isolated packaging check. Experimental material reconstruction is excluded.
+
+Earlier measurements below describe historical workloads and builds only.
 
 ## v0.6.0 — 2026-12-15
 
@@ -12,29 +19,31 @@ Quantitative claims cite a file in this package or the verified Ascend 910C expe
 
 ## v0.5.0 — 2026-12-15
 
-Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`.
+Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`), CANN 9.0.0, PyTorch 2.7.1, `torch_npu 2.7.1.post4`. Sources: internal V05 research records (STEP1–STEP4) in the development repository, not shipped in the sdist.
 
 ### Added
-- **General `C`-channel textures and feature maps (`[C, H, W]` SoA):** area-weighted mipmap build and gradient pullback generalized from `C = 3` to any `C >= 1` (`mipmap_area_kernel.cpp`, `mipmap_area_backward_kernel.cpp`), plus new trilinear forward/backward kernels (`trilinear_v05_kernel.cpp`, `trilinear_v05_backward_kernel.cpp`) and host planner (`trilinear_v05_plan.h`). Swizzled `33×33` tiles are padded to 512 B per tile (`C = 3` layout identical to `v0.4.0`); the planner computes the UB budget up front (`224 KiB` safe limit) and fails closed with `TRILINEAR_V05_UB_BUDGET_EXCEEDED`.
-- **Multi-pass chunked binning:** removes the `kMaxBinnedTiles = 8192` limit by binning fine tiles in passes of `<= 8192` tiles with fully static shapes (`NPUGraph` compatible), zero GM atomics and guarded 31-bit indexing; `4096×4608` atlases (`>= 3` passes) run natively.
-- **`dr.interpolate` backward for `numTris > 32` (`interpolate_v05_kernel.cpp`, `interpolate_v05_plan.h`):** Triangle-Group CSR reduction (groups of 32 triangles, multi-pass group binning, deterministic atomic-free `dAttr` accumulation in UB). The `<= 32` fast path is kept.
-- **`backend="v05"`** for `trilinear_texture` / `interpolate_trilinear`, reusing `create_trilinear_plan_cache` / `frozen_geometry`. `v05` is selected automatically for `C != 3` textures and when a `v04` request would exceed `8192` fine tiles; the global default remains `"v03"`.
-- Tests: `tests/test_v05_plan.cpp` (host planners, FP64 reference for the interpolate backward), `tests/test_v05_offline.py` (API and dispatch), `tests/test_v05_npu.py` (live NPU).
+- **General `C`-channel textures and feature maps (`[C, H, W]` SoA):** area-weighted mipmap build and pullback (`mipmap_area_kernel.cpp`, `mipmap_area_backward_kernel.cpp`) and new trilinear forward/backward kernels (`trilinear_v05_kernel.cpp`, `trilinear_v05_backward_kernel.cpp`, host planner `trilinear_v05_plan.h`) for any `C >= 1`, verified for `C ∈ {1, 3, 4, 8, 16}`. Swizzled `33×33` tiles are padded to 512 B per tile (`C=3` layout identical to `v0.4.0`); the planner checks the AI Core UB budget up front (`224 KiB` safe limit) and fails closed with `TRILINEAR_V05_UB_BUDGET_EXCEEDED`.
+- **Multi-pass chunked binning:** removes the `v0.4.0` `kMaxBinnedTiles = 8192` limit by splitting fine tiles into passes of `<= 8192` tiles with fully static shapes (`NPUGraph` compatible), `0` GM atomics and guarded 31-bit indexing. Large atlases such as `4096×4608` (`24,572` fine tiles, `3` passes) now run natively.
+- **`dr.interpolate` backward for `numTris > 32` (`interpolate_v05_kernel.cpp`, `interpolate_v05_plan.h`):** Triangle-Group CSR reduction (groups of 32 triangles, multi-pass group binning, deterministic atomic-free `dAttr` accumulation in UB); the single-kernel fast path for `<= 32` triangles is kept.
+- **`backend="v05"`** for `trilinear_texture` / `interpolate_trilinear` with `plan_cache` and `frozen_geometry` support (`create_trilinear_v05_plan_cache`). The `v05` path is selected automatically for `C != 3` textures and when a `v04` request would exceed `8192` fine tiles; the global default remains `"v03"`.
+- Tests: `tests/test_v05_step1_plan.cpp` (host planners), `tests/test_v05_offline.py`, `tests/test_v05_npu.py`.
 
 ### Changed
-- `v05` backward kernels read `grad_out` through 1D UB batches of 256 pixels, skip batches without coverage, and use a channel-outer loop in the fine pass; the forward coarse-combine pass hoists per-pixel level weights out of the channel loop.
+- `v05` backward kernels: 1D UB batching of `grad_out` in 256-pixel batches (instead of scalar GM reads), early skip of batches without coverage, and a channel-outer loop in `trilinear_v05_bwd_fine_kernel`; `l0`/`l1`/`t` hoisted out of the channel loop in `trilinear_v05_fwd_coarse_combine_kernel`. `bwd_coarse_combine` dropped from `65.09 ms` to `34.55 ms` (**`1.88×`**) and the `v05` backward got **`1.26–1.28×`** faster (**`1.16–1.18×`** total) across `C = 3…16` (`512² × 8`, coherent UV, median of 3 runs).
 
 ### Fixed
-- Build fixes for CANN 9.0.0 (`ccec` host lambdas, `torch_npu` graph-capture detection).
-- `int32` tensor pointers in the interpolate/`v05` bindings, contiguous `DataCopyPad` writes for `d_rast` UV gradients, and `[3, C]` attribute indexing consistent with the forward kernel.
-- `TrilinearV05PlanCache` validity is accessed only through `is_valid()` / `mark_valid()` (enforced by `tests/check_mipmap_source.py`).
+- CANN 9.0.0 build: `ccec` host-lambda issue and the `torch_npu` graph-capture check.
+- `int32` tensor pointers in `py_interpolate_bwd` / `py_trilinear_v05_forward` / `py_trilinear_v05_backward`; contiguous `DataCopyPad` instead of scalar `SetValue` on `d_rast_uv`; `tri_attr` indexed as `[3, C]` consistently with the forward kernel.
+- `TrilinearV05PlanCache` validity is accessed through `is_valid()` / `mark_valid()` (enforced by `tests/check_mipmap_source.py`).
 
-### Measured on Ascend 910C (live, median of 3 runs, `0 NaN/Inf`)
-- `v05` trilinear texturing, `512² × 8` views, coherent UV, `frozen_geometry=True`, forward + backward: `C = 1` **`78.93 ms`** (**`26.57 Mpx/s`**), `C = 4` `238.41 ms`, `C = 8` `444.21 ms`, `C = 16` `862.32 ms`.
+### Measured on Ascend 910C (live, `0 NaN/Inf`)
+- **Native `4096×4608` atlas (`ROBOT-AB-02`, `70,596` triangles, `6 × 512×512`, `frozen_geometry=True`, 60 Adam steps):** **`485.9 ms/step`**, **`48.31 dB` PSNR** (vs. `46.15 dB` on the `2048×2304` atlas in `v0.4.0`).
+- **`C = 8` PBR smoke test** (albedo + normal + roughness + metallic, `2048×2304` atlas, 20 Adam steps): **`469.5 ms/step`**, loss `0.024196 → 0.002071`.
+- **`dr.interpolate` fwd + bwd on `70,596` triangles (`ROBOT-AB-01`, `1 × 512×512`):** `3.972 ms` forward + `9.744 ms` backward (`13.708 ms/step`).
 
 ### Verification
-- Ascend 910C: `tests/test_v05_npu.py` **3/3** PASS and strict preflight `tests/npu_preflight.py` **37/37** PASS (`0` skipped; `v0.3.0` + `v0.4.0` + `v0.5.0` suites).
-- Offline: `test_v05_plan`, `v0.4.0` offline suites and the sdist smoke workflow on Python 3.11 / 3.12.
+- Ascend 910C: `tests/test_v05_npu.py` **3/3** PASS (adjoint identity for `C ∈ {1, 3, 4, 8, 16}`, `4096×4608` multi-pass atlas, `d_u, d_v` within `1e-4` of the FP64 reference for 33 / 257 / 70,596 triangles) and strict preflight `tests/wave5_npu_preflight.py` **37/37** PASS (`0` skipped; `v0.3.0` + `v0.4.0` + `v0.5.0`).
+- Offline: `test_v05_step1_plan` (`V05_STEP1_PLAN_TESTS_OK`), `v0.4.0` offline suites, and the sdist smoke workflow on Python 3.11 / 3.12.
 
 ## v0.4.0 — 2026-12-15
 
@@ -47,36 +56,36 @@ Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`, 32 AI V
   - Raised default Mode B UB-resident budget (`kDefaultCoarseBudgetBytes = 81920`) so `64×64` down to `1×1` (`65,568 B` on `512×512`) stays UB-resident without GM scatter.
   - Deterministic split-tile `FineTaskMeta` parallelism on fine levels with `< 32` tiles (`128×128` → 32 tasks) + atomic-free reduction and neighbor halo fold in `unpack_and_fold_halo_kernel`.
 - **Temporal Plan Reuse (`create_trilinear_plan_cache`, `frozen_geometry=True`):** static `TrilinearV04PlanCache` workspace handle (`NPUGraph` / `dr.hybrid_autopilot` compatible) that skips Postman sorting completely when geometry is static.
-- **Explicit backend selection:** `interpolate_trilinear(..., backend="v03"|"v04", plan_cache=..., frozen_geometry=..., coarse_budget_bytes=...)` follows the same explicit backend contract as `trilinear_texture`; the global default remains `"v03"`.
-- **Testing & benchmarking:** live-NPU regression suites (`tests/test_trilinear_v04_npu.py`, `tests/test_trilinear_v04_graph_npu.py`), strict preflight (`tests/npu_preflight.py`), offline Python and host C++ tests, and a reproducible A/B runner (`benchmarks/ab_bench.py`, `benchmarks/bench_archive.py`, `benchmarks/bench_process.py`).
-- **Adoption & packaging:**
-  - `nvdiffrast -> ascend-diffrast` API migration guides (`docs/MIGRATION_NVDIFFRAST.md`, `docs/MIGRATION_NVDIFFRAST_zh.md`).
+- **Explicit Backend & Hardening (Wave 5 & 5.1):**
+  - `interpolate_trilinear(..., backend="v03"|"v04", plan_cache=..., frozen_geometry=..., coarse_budget_bytes=...)` selects the same explicit backend contract as `trilinear_texture`; the global default remains `"v03"`.
+  - Live-NPU regression suite `tests/test_trilinear_v04_wave51_npu.py`, strict preflight `tests/wave5_npu_preflight.py`, Wave 5 A/B runner (`benchmarks/wave5_ab.py`, `benchmarks/wave5_archive.py`), and `scripts/fetch_wave5_assets.py`.
+- **Adoption & Packaging:**
+  - `nvdiffrast -> ascend-diffrast` migration guides (`docs/MIGRATION_NVDIFFRAST.md`, `docs/MIGRATION_NVDIFFRAST_zh.md`).
   - Self-contained examples: `examples/multiview_texture_v04.py` (`v0.4.0` + `frozen_geometry` + `plan_cache`) and `examples/deform_sparse_aa.py` (`SparseAA`).
-  - Improved `setup.py` / `pyproject.toml` (`ASCEND_HOME_PATH` auto-detection, `MAX_JOBS`) and an offline CI workflow (`.github/workflows/ci.yml`: sdist packaging check, offline Python tests, host C++ planner tests).
+  - Improved `setup.py` / `pyproject.toml` (`v0.4.0`, `ASCEND_HOME_PATH` auto-detection, `MAX_JOBS`) and offline CI smoke workflow (`.github/workflows/ci-sdist.yml`).
 
 ### Fixed
 - `PlanCacheGraphLease` gives one `TrilinearV04PlanCache` exclusively to one `NPUGraph`; eager use, invalidation, or a second graph fails closed while the graph owns the workspace until `lease.reset()`/`step.release()`.
 - Graph replay validates a frozen identity/version snapshot of every captured geometry tensor before `graph.replay()`; UV, barycentric/raster, LOD/`uv_da`, or `tri_id` updates after capture raise `TRILINEAR_V04_GRAPH_GEOMETRY_CHANGED` while texture updates remain allowed.
 - `TrilinearV04PlanCache` reuses Postman CSR only when UV, LOD/`uv_da`, and `tri_id` are the same versioned tensors, synchronizes cross-stream non-capture reuse (and Python-derived `tri_id`/barycentric UV caches), and always repacks the current mipmap pyramid on backward.
 - `_FusedTexture.backward()` pins the reference backend to `v03`; `NPUGraph` capture reuses the pre-filled workspace via `torch.npu.is_current_stream_capturing()`; `hybrid_autopilot` uses `reset(restore_params=False)` after capture so geometry `_version` is preserved.
-- A/B benchmark workers run in isolated process groups with bounded execution and atomic preservation of partial/failed results.
+- Wave 5 benchmark workers run in isolated process groups with bounded execution and atomic preservation of partial/failed results.
 
 ### Changed
 - `trilinear_v04_backward`: locked default `use_pregather_go=False` after live Ascend 910C A/B testing showed `use_pregather_go=False` outperforms pre-gathering `grad_out` by `8.66 ms` (`UNIFORM_RANDOM_UV`) and `29.45 ms` (`COHERENT_MULTIVIEW_UV`) on `512²×8`.
 - `trilinear_v04_fwd_coarse_combine` & `trilinear_v04_bwd_coarse_combine`: interleaved `[max_entries, 4]` CSR slots and skipped unnecessary `u/v/go` `DataCopyPad` loads on 256-pixel batches with no coarse-level hits.
 
-### Measured on Ascend 910C (median of 3 runs, `0 NaN/Inf`)
-Speedups are quoted as `v0.4.0` (`v0.4.0` with `frozen_geometry=True`) vs. `v0.3.0`.
-- **`UNIFORM_RANDOM_UV` (`512² × 8`):** `705.14 ms` → `115.20 ms` (`99.54 ms` frozen): **`6.12×`** (**`7.08×`** frozen); backward alone `630.93 → 69.85 ms` (**`9.03×`**); `21.07 Mpx/s` frozen.
-- **`COHERENT_MULTIVIEW_UV` (`512² × 8`, `lod=1.25`):** `364.76 ms` → `138.67 ms` (`111.29 ms` frozen): **`2.63×`** (**`3.28×`** frozen); `18.84 Mpx/s` frozen.
-- **`256² × 16`:** `UNIFORM_RANDOM_UV` `318.41 → 60.50 / 52.67 ms` (**`5.26×`**, `6.05×` frozen); `COHERENT_MULTIVIEW_UV` `170.06 → 72.22 / 56.57 ms` (**`2.35×`**, `3.01×` frozen).
-- **`512² × 1`:** `UNIFORM_RANDOM_UV` `91.74 → 21.41 / 17.48 ms` (**`4.28×`**, `5.25×` frozen); `COHERENT_MULTIVIEW_UV` `52.67 → 21.42 / 17.49 ms` (**`2.46×`**, `3.01×` frozen).
-- **End-to-end scenes `S0–S5`:** `S0` `64×64` anchor **`0.92×`** (about 8% slower than `v0.3.0`), `S1` `1.79×` (`2.06×` frozen), `S2` `1.22×` (`1.22×` frozen), `S3` `1.57×` (`1.92×` frozen), `S4` 49,928 tris `2.24×` (`2.71×` frozen), `S5` dynamic geometry `1.37×`.
-- **Memory:** `v0.4.0` allocates about `1.7×` the workspace HBM of `v0.3.0` (`~414 MB` vs. `~243 MB` on `512²×8`).
+### Measured on Ascend 910C (Wave 4 & Wave 5.1 live, median of 3 runs, `0 NaN/Inf`)
+- **`UNIFORM_RANDOM_UV` (`512² × 8`):** `v0.3.0` **`705.14 ms`** (`630.93 ms` Bwd) → `v0.4.0` **`115.20 ms`** (`69.85 ms` Bwd, **`6.12×`** total / **`9.03×`** Bwd) → `v0.4.0 + frozen` **`99.54 ms`** (**`7.08×`**, **`21.07 Mpx/s`**).
+- **`COHERENT_MULTIVIEW_UV` (`512² × 8`, `lod=1.25`):** `v0.3.0` **`364.76 ms`** (`291.40 ms` Bwd) → `v0.4.0` **`138.67 ms`** (`81.19 ms` Bwd, **`2.63×`**) → `v0.4.0 + frozen` **`111.29 ms`** (**`3.28×`**, **`18.84 Mpx/s`**).
+- **`256² × 16`:** `UNIFORM_RANDOM_UV` `318.41 → 60.50 / 52.67 ms` (**`6.05×`**); `COHERENT_MULTIVIEW_UV` `170.06 → 72.22 / 56.57 ms` (**`3.01×`**).
+- **`512² × 1`:** `UNIFORM_RANDOM_UV` `91.74 → 21.41 / 17.48 ms` (**`5.25×`**); `COHERENT_MULTIVIEW_UV` `52.67 → 21.42 / 17.49 ms` (**`3.01×`**).
+- **Wave 5.1 `S0–S5`:** all 6 scenes PASS (`S1` **`2.06×`**, `S3` **`1.92×`**, `S4` 49,928 tris **`2.71×`**, `S5` dynamic **`1.37×`**); `ROBOT-AB-02` (`2048×2304` atlas, `6 × 512×512`) **`131.018 ms/step`**, **`46.15 dB` PSNR**, `0 NaN/Inf`.
 
 ### Verification
-- Ascend 910C clean build + strict preflight (`tests/npu_preflight.py`): **34/34** NPU tests PASS (`skipped = 0`), including **39/39** golden FP64 vector checks (`81920 B` / `0 B` / `128 B`), `v0.4.0` vs. `v0.3.0` parity, temporal plan reuse, `HybridAutopilot` (`NPUGraph`, `0 NaN/Inf`), graph-lease/replay tests, and **16/16** `v0.3.0` regression tests. Both new examples ran with `0 NaN/Inf`.
-- Offline Python tests and host C++ planner tests (`test_trilinear_v04_plan`, `test_trilinear_v04_cache_state`) PASS.
+- Ascend 910C clean build + strict preflight (`tests/wave5_npu_preflight.py`): **34/34** NPU tests PASS (`4.341 s`, `skipped = 0`), including **39/39** golden FP64 vector checks (`81920 B` / `0 B` / `128 B`), `v0.4.0` vs. `v0.3.0` parity, `TemporalPlanReuse`, `HybridAutopilot` (`NPUGraph`, `0 NaN/Inf`), Wave 5.1 lease/replay tests, and **16/16** `v0.3.0` regression tests.
+- Offline Python & host C++ tests: **19/19** Python tests (`1.041 s`) and `test_trilinear_v04_plan` (`TRILINEAR_V04_PLAN_TESTS_OK`) PASS.
+- NVIDIA CUDA `nvdiffrast` direct comparison measurements are not yet populated (`cuda_nvdiffrast_ms: null` in the internal comparison record of the development repository, not shipped in the sdist).
 
 ## v0.3.0 — 2026-12-14
 
