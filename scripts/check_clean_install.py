@@ -47,6 +47,11 @@ package_dir = pathlib.Path(spec.origin).resolve().parent
 assert package_dir.is_relative_to(pathlib.Path(sys.argv[2]).resolve()), package_dir
 assert not list(package_dir.glob("_ascend_diffrast_c*.so")), "unexpected native .so in packaging-only install"
 
+doctor_spec = importlib.util.find_spec("ascend_diffrast_doctor")
+assert doctor_spec is not None and doctor_spec.origin, "installed doctor package not importable"
+doctor_dir = pathlib.Path(doctor_spec.origin).resolve().parent
+assert doctor_dir.is_relative_to(pathlib.Path(sys.argv[2]).resolve()), doctor_dir
+
 version = md.version("ascend_diffrast")
 assert version == expected["version"], (version, expected["version"])
 
@@ -54,6 +59,15 @@ hashes = {}
 for path in sorted(package_dir.glob("*.py")):
     hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
 assert hashes == expected["package_hashes"], (hashes, expected["package_hashes"])
+
+doctor_hashes = {}
+for path in sorted(doctor_dir.glob("*.py")):
+    doctor_hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+assert doctor_hashes == expected["doctor_hashes"], (doctor_hashes, expected["doctor_hashes"])
+
+console = {ep.name for ep in md.distribution("ascend_diffrast").entry_points
+           if ep.group == "console_scripts"}
+assert "ascend-diffrast" in console, console
 
 # Minimal torch dependency shim: import-time modules only need these classes.
 torch = types.ModuleType("torch")
@@ -91,6 +105,13 @@ sys.modules["torch.optim"] = optim
 import ascend_diffrast as dr
 assert dr.__version__ == expected["version"]
 assert dr.NATIVE_EXTENSION_AVAILABLE is False
+assert callable(dr.self_test)
+assert "self_test" in dr.__all__
+
+import ascend_diffrast_doctor as doctor
+assert doctor.SCHEMA == "ascend-diffrast.doctor/1"
+assert callable(doctor.main)
+assert "self_test" in doctor.CHECK_ORDER
 try:
     dr._C.rasterize_fwd
 except dr.NativeExtensionUnavailable as exc:
@@ -107,7 +128,8 @@ else:
     raise AssertionError("mipmap fallback did not fail loudly")
 
 print(json.dumps({"version": version, "package_dir": str(package_dir),
-                  "python_files": len(hashes), "native_available": False}))
+                  "python_files": len(hashes), "doctor_files": len(doctor_hashes),
+                  "native_available": False}))
 '''
 
 
@@ -153,6 +175,9 @@ def main() -> int:
         package_files = sorted((sdist_root / "python" / "ascend_diffrast").glob("*.py"))
         if not package_files:
             raise RuntimeError("sdist contains no python/ascend_diffrast/*.py files")
+        doctor_files = sorted((sdist_root / "python" / "ascend_diffrast_doctor").glob("*.py"))
+        if not doctor_files:
+            raise RuntimeError("sdist contains no python/ascend_diffrast_doctor/*.py files")
         pyproject = sdist_root / "pyproject.toml"
         if not pyproject.is_file():
             raise RuntimeError("sdist contains no pyproject.toml")
@@ -167,6 +192,9 @@ def main() -> int:
             "version": version,
             "package_hashes": {
                 p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in package_files
+            },
+            "doctor_hashes": {
+                p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in doctor_files
             },
         }
         expected_path = tmp / "expected.json"

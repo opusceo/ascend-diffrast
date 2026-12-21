@@ -1,6 +1,30 @@
 # Changelog
 
-## 0.7.0 · 2026-12-19
+## 0.7.1 · 2026-12-21
+
+- The package version is `0.7.1`. The published `0.7.0` archive and its qualified native results are unchanged.
+- `setup.py` reads the version from `pyproject.toml`, so the archive name, the distribution metadata and `ascend_diffrast.__version__` share one declared source. The packaging check still requires `__version__` to match that declaration.
+- All 15 installation and regression scenarios passed on Ascend 910C. See [release notes](RELEASE_NOTES.md). No kernel, public signature, default backend or numerical tolerance changed.
+
+### diagnostics (V071-03)
+
+- New command `ascend-diffrast doctor` with a text and a JSON report (`schema ascend-diffrast.doctor/1`). It checks the Python version and architecture, `torch` and `torch_npu` and their versions, `ASCEND_HOME_PATH` and `ascendc.cmake`, `npu-smi`, the extension file, the extension load including the original error, the import origin, `RUNPATH` and `DT_NEEDED`, the `_GLIBCXX_USE_CXX11_ABI` match, the device count and name, and the package version against the metadata. Exit codes: `0` all good, `1` missing runtime, `2` ABI mismatch, `3` missing library, `4` device unavailable, `5` `self_test` failed, `64` invalid arguments. Every failing check carries a remediation.
+- The doctor runs without `torch`, `torch_npu` or the compiled extension, because it lives in the separate standard-library-only package `ascend_diffrast_doctor` and probes the framework stack in a subprocess. The default run is passive and never initialises the NPU; `--device-test` and `--self-test` are the only active steps and must be requested explicitly. `--timeout` bounds every subprocess probe.
+- New public function `dr.self_test()` renders a fixed 64x64 two-triangle scene with the native kernels and compares forward and backward against a float64 CPU reference, plus an independent finite-difference check of the position gradient. Tolerances follow the qualified candidate: forward `L∞ <= 1e-5`, backward relative `<= 1e-4` and absolute `<= 1e-6` near zero.
+- `scripts/check_clean_install.py` now also verifies the installed doctor package, its file hashes and the `ascend-diffrast` console script. `scripts/check_sdist_packaging.py` requires the new sources.
+- The public API gains exactly one symbol, `self_test`, and one module, `ascend_diffrast.selftest`. No existing signature, default backend, numerical tolerance or kernel changed.
+
+### clean installation (V071-02)
+
+- `setup.py` bounds the influence of third-party `egg_info.writers` plugins: a foreign writer that fails to import is skipped with a warning instead of aborting the build, a foreign writer that imports still runs, and writers shipped by setuptools are untouched. The behaviour is selected with `ASCEND_DIFFRAST_EGG_INFO_WRITERS` (`tolerate` default, `ignore`, `error`).
+- `setup.py` reports a missing preinstalled `torch`, `torch_npu` or `pybind11` before CMake runs, and logs the build environment.
+- The reviewed source archive is built with `ASCEND_DIFFRAST_EGG_INFO_WRITERS=ignore`, so it never depends on host plugins, and an existing archive is never overwritten silently.
+- License metadata is verified in one place: table form `license = {text = "Apache-2.0"}`, one matching classifier, the Apache-2.0 `LICENSE`, `NOTICE` and a consistent `PKG-INFO`.
+- Installation documentation states the preinstalled build profile, why build isolation is not used, and what a packaging-only install can and cannot do.
+- Packaging checks are stricter: `scripts/check_sdist_packaging.py` parses the `PKG-INFO` headers instead of matching substrings, verifies the guard structurally, and builds with `--no-isolation` when no archive is passed. `scripts/package_diffrast.py` requires `--out`, refuses to replace any of its three outputs without `--force` and replaces each output atomically.
+- No public API, default backend, numerical tolerance or kernel changed.
+
+## 0.7.0
 
 - Added GGX direct lighting, split-sum image-based lighting and the detached adjoint atlas initializer.
 - Changed v05 boundary indexing and single-tile wrap halos. Complementary weights now use distance to the adjacent centre on bounded NPOT inputs. The earlier native texture-gradient failure is retained as a strict regression.
@@ -58,7 +82,7 @@ Hardware for all NPU measurements: Huawei Ascend 910C (`Ascend910_9362`, 32 AI V
 - **Temporal Plan Reuse (`create_trilinear_plan_cache`, `frozen_geometry=True`):** static `TrilinearV04PlanCache` workspace handle (`NPUGraph` / `dr.hybrid_autopilot` compatible) that skips Postman sorting completely when geometry is static.
 - **Explicit Backend & Hardening (Wave 5 & 5.1):**
   - `interpolate_trilinear(..., backend="v03"|"v04", plan_cache=..., frozen_geometry=..., coarse_budget_bytes=...)` selects the same explicit backend contract as `trilinear_texture`; the global default remains `"v03"`.
-  - Live-NPU regression suite `tests/test_trilinear_v04_wave51_npu.py`, strict preflight `tests/wave5_npu_preflight.py`, Wave 5 A/B runner (`benchmarks/wave5_ab.py`, `benchmarks/wave5_archive.py`), and `scripts/fetch_wave5_assets.py`.
+  - Live-NPU regression suite `tests/test_trilinear_v04_wave51_npu.py`, strict preflight `tests/wave5_npu_preflight.py`, Wave 5 A/B runner (`benchmarks/wave5_ab.py`, `benchmarks/wave5_archive.py`), and the asset fetcher `scripts/fetch_wave5_assets.py`, which lives in the development repository and is not part of this source archive.
 - **Adoption & Packaging:**
   - `nvdiffrast -> ascend-diffrast` migration guides (`docs/MIGRATION_NVDIFFRAST.md`, `docs/MIGRATION_NVDIFFRAST_zh.md`).
   - Self-contained examples: `examples/multiview_texture_v04.py` (`v0.4.0` + `frozen_geometry` + `plan_cache`) and `examples/deform_sparse_aa.py` (`SparseAA`).

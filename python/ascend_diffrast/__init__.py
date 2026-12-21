@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 from typing import Tuple
 
@@ -263,6 +263,7 @@ from .mipmap import (  # noqa: E402
     trilinear_texture,
     interpolate_trilinear,
 )
+from .selftest import self_test  # noqa: E402
 
 __all__ = [
     "rasterize",
@@ -306,6 +307,7 @@ __all__ = [
     "unpack_pbr_atlas",
     "export_pbr_maps",
     "export_glb",
+    "self_test",
     "NATIVE_EXTENSION_AVAILABLE",
     "NativeExtensionUnavailable",
     "__version__",

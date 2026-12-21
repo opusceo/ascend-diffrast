@@ -41,8 +41,15 @@ include python/ascend_diffrast/baking.py
 include python/ascend_diffrast/fused.py
 include python/ascend_diffrast/ibl.py
 include python/ascend_diffrast/mipmap.py
+include python/ascend_diffrast/selftest.py
 include python/ascend_diffrast/shading.py
 include python/ascend_diffrast/texture.py
+include python/ascend_diffrast_doctor/__init__.py
+include python/ascend_diffrast_doctor/__main__.py
+include python/ascend_diffrast_doctor/checks.py
+include python/ascend_diffrast_doctor/cli.py
+include python/ascend_diffrast_doctor/probe.py
+include python/ascend_diffrast_doctor/report.py
 include python/ascend_diffrast_ext.cpp
 include python/fused_pipeline.hpp
 include rasterize_backward_kernel.cpp
@@ -86,6 +93,9 @@ include tests/test_v07062_vectors_npu.py
 include tests/test_v07062_wrap_offline.py
 include tests/test_v0707_boundaries_npu.py
 include tests/test_v070_kink_offline.py
+include tests/test_v071_doctor_offline.py
+include tests/test_v071_egg_info_guard.py
+include tests/test_v071_selftest_offline.py
 include tests/test_v07_ibl.py
 include tests/test_v07_shader.py
 include tests/test_wave5_benchmark_offline.py

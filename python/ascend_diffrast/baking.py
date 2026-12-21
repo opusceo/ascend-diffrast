@@ -1,4 +1,4 @@
-"""Multi-view PBR texture baking utilities for ascend-diffrast v0.7.0.
+"""Multi-view PBR texture baking utilities for ascend-diffrast.
 
 Implements three modern baking primitives on top of v0.5.0 NPU operators:
 1. 1-Pass Adjoint Warm-Start (exact linear adjoint A^T via trilinear backward)

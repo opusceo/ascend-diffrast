@@ -1,12 +1,29 @@
+# Dependency separation, see research/V071-02.md:
+#
+#   build tooling       [build-system].requires below. Installed by pip, or
+#                       already present when building with --no-build-isolation.
+#   preinstalled stack  torch, torch_npu, pybind11, CMake, a C++17 compiler and
+#                       the CANN toolkit. Deliberately NOT declared in
+#                       [build-system].requires: build isolation cannot provide
+#                       them and would break the native build. setup.py reports
+#                       a missing module before CMake runs.
+#   runtime             [project].dependencies.
+#   optional            [project].optional-dependencies.
+#
+# tqdm is not a dependency of this project in any phase.
+
 [build-system]
 requires = ["setuptools>=65.5", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ascend_diffrast"
-version = "0.7.0"
+version = "0.7.1"
 description = "Pure Ascend C AI Vector SIMD differentiable rasterization and trilinear mipmap engine for Ascend 910C + torch_npu"
 readme = "README.md"
+# Supported license form: TOML table with text, loadable by setuptools 65.5.
+# The SPDX string form needs setuptools>=77 and is not used; the decision and
+# its evidence are recorded in research/V071-02.md.
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
 dependencies = ["torch==2.7.1", "torch-npu==2.7.1.post4"]
@@ -19,6 +36,12 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
 ]
+
+[project.scripts]
+# The doctor lives outside the ascend_diffrast package on purpose: importing
+# ascend_diffrast requires torch, and the diagnostics must keep working when
+# torch, torch_npu or the compiled extension are missing.
+ascend-diffrast = "ascend_diffrast_doctor.cli:main"
 
 [project.optional-dependencies]
 baking = ["numpy", "Pillow", "trimesh"]
