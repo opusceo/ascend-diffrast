@@ -1,17 +1,25 @@
-# Ascend-DiffRast 0.7.1
+# Ascend-DiffRast 0.8.0
 
 [English](README.md) · [安装与兼容性](docs/INSTALL.md) · [迁移指南](docs/MIGRATION_NVDIFFRAST_zh.md) · [基准测试](docs/BENCHMARKS.md) · [版本记录](CHANGELOG.md)
 
 面向华为昇腾的可微渲染库。Ascend C 算子实现光栅化、属性插值、抗锯齿及纹理采样，通过 PyTorch 自动微分参与优化。本版还提供 GGX 直接光照、基于图像的光照和多视角材质烘焙的伴随初始化。
 
-**源码正式版。[下载已验证的源码包](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.7.1)。** 原生算子必须在昇腾 NPU 上运行。仅成功导入 Python 包不能证明扩展已正确安装。验证环境为 Linux aarch64、Ascend 910C、CANN 9.0.0、Python 3.11.4、torch 2.7.1+cpu 和 torch_npu 2.7.1.post4。请先加载 CANN 环境并安装匹配的依赖。预装的构建依赖、不使用构建隔离的原因以及第三方 `egg_info.writers` 插件的处理方式见[安装与兼容性](docs/INSTALL.md)。在解压后的源码根目录执行以下命令。
+## 安装预编译 wheel
+
+[GitHub 下载](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.8.0) · [AtomGit 下载](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast/releases/tag/v0.8.0)
+
+适用于 Linux aarch64 和 CPython 3.11。已验证的环境为昇腾 910C A3、CANN 9.0.0、Python 3.11.4、torch 2.7.1+cpu 和 torch_npu 2.7.1.post4。请先核对[运行环境](docs/INSTALL.md)，在已安装上述依赖的干净环境中加载 CANN 的 `set_env.sh`，然后在下载目录执行以下命令。自检会使用 NPU。
 
 ```bash
-python -m pip install --no-build-isolation --no-deps .
-python tests/wave5_npu_preflight.py --output preflight.json
+set -e
+wheel=ascend_diffrast-0.8.0-cp311-cp311-linux_aarch64.whl
+echo "f43f14d78df578e4e98a8c442612fa3f929fb2cb9bbffd6e89414f76b0aeabd0  $wheel" | sha256sum -c -
+PYTHONNOUSERSITE=1 python -m pip install --no-deps --no-index --only-binary=:all: "./$wheel"
+ascend-diffrast doctor --self-test
 ```
 
-不使用构建隔离，是因为构建需要预装的 `torch`、`torch_npu`、`pybind11` 和 CANN 工具链。导入失败的第三方 `egg_info.writers` 插件不会再中断构建，导入成功的插件照常运行；详见 `ASCEND_DIFFRAST_EGG_INFO_WRITERS`。
+验证结果及回退步骤见[发行说明](RELEASE_NOTES.md)，源码编译方法见[安装指南](docs/INSTALL.md)。
+
 
 ## 检查安装
 

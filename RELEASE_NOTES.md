@@ -1,34 +1,31 @@
-# Ascend-DiffRast 0.7.1
+# Ascend-DiffRast 0.8.0 · Native wheel for Ascend 910C
 
-## Clean installation and diagnostics
+Install the prebuilt extension without a compiler. The wheel was tested on one Ascend 910C A3 with Ubuntu 20.04.5 aarch64, glibc 2.31, CPython 3.11.4, CANN 9.0.0, torch 2.7.1+cpu and torch_npu 2.7.1.post4 (C++11 ABI enabled). The wheel tag does not identify the CANN or torch ABI. Other configurations remain unqualified.
 
-Verify the tar.gz with SHA256SUMS. Load CANN and preinstall the dependencies in [INSTALL.md](https://github.com/opusceo/ascend-diffrast/blob/v0.7.1/docs/INSTALL.md). From the extracted directory, run:
+Use a clean environment with this runtime already installed. Source your CANN `set_env.sh` and download the wheel from [GitHub](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.8.0) or [AtomGit](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast/releases/tag/v0.8.0). Run the following in the download directory. The self-test uses the NPU.
 
-    python -m pip install --no-build-isolation --no-deps .
-    ascend-diffrast doctor --json
-    ascend-diffrast doctor --self-test
+## 昇腾 910C 原生安装包
 
-The first check is passive. The second runs a forward and backward test on the NPU. Python callers can use ascend_diffrast.self_test(). A third-party metadata plugin that fails to import no longer blocks installation by default.
+本版提供预编译 wheel，无需本地编译。已验证的环境为单卡昇腾 910C A3、Ubuntu 20.04.5 aarch64、glibc 2.31、CPython 3.11.4、CANN 9.0.0、torch 2.7.1+cpu 和 torch_npu 2.7.1.post4（启用 C++11 ABI）。wheel 标签无法区分 CANN 和 torch ABI，其他环境尚未验证。
 
-All 15 scenarios passed on Ascend 910C, Linux aarch64, CANN 9.0.0, CPython 3.11.4, torch 2.7.1+cpu and torch_npu 2.7.1.post4, including upgrade from 0.7.0 and reinstallation. Native regression covered 49 tests, 39 reference vectors, GGX and IBL. The default backend remains v03.
+请在已安装上述运行时的干净环境中加载 CANN 的 `set_env.sh`，从 [GitHub](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.8.0) 或 [AtomGit](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast/releases/tag/v0.8.0) 下载 wheel，在下载目录执行以下命令。自检会使用 NPU。
 
-This source release requires compilation. Binary builds varied across runs. Passive HBM usage rose by 1 MB within the measured 2 MB idle range. The ELF check warned about four libraries resolved at runtime. Python 3.12 was tested for packaging only.
+```bash
+set -e
+wheel=ascend_diffrast-0.8.0-cp311-cp311-linux_aarch64.whl
+echo "f43f14d78df578e4e98a8c442612fa3f929fb2cb9bbffd6e89414f76b0aeabd0  $wheel" | sha256sum -c -
+PYTHONNOUSERSITE=1 python -m pip install --no-deps --no-index --only-binary=:all: "./$wheel"
+ascend-diffrast doctor --self-test
+```
 
-## 源码安装与诊断
+## Validation · 验证结果
 
-请使用 SHA256SUMS 校验 tar.gz 源码包，加载 CANN 环境，按[安装说明](https://github.com/opusceo/ascend-diffrast/blob/v0.7.1/docs/INSTALL.md)预装依赖，然后在解压目录中执行上面的命令。第一项诊断为被动检查，第二项在 NPU 上验证前向和反向计算。Python 用户也可调用 ascend_diffrast.self_test()。默认情况下，无法导入的第三方元数据插件不再阻断安装。
+All 11 qualification scenarios passed, including clean installation, forward and backward checks, 49 native tests with 39 reference combinations, direct GGX, batch IBL and reinstallation. The default backend remains v03. No unexpected compilation occurred. Python 3.12 received CPU packaging checks only.
 
-在昇腾 910C、Linux aarch64、CANN 9.0.0、CPython 3.11.4、torch 2.7.1+cpu 和 torch_npu 2.7.1.post4 上，全部 15 项场景通过，包括从 0.7.0 升级和重新安装。原生回归覆盖 49 项测试、39 组参考向量、GGX 和 IBL。默认后端仍为 v03。
+全部 11 项验证通过，包括干净安装、前向和反向检查、49 项原生测试（含 39 组参考组合）、直接 GGX、批量 IBL 以及重新安装。默认后端仍为 v03，未发生意外编译。Python 3.12 仅通过 CPU 打包检查。
 
-本版需要本地编译。多次构建的二进制文件存在差异。被动检查期间 HBM 增加 1 MB，处于实测 2 MB 空闲波动范围内。ELF 检查提示的四个库在运行时成功加载。Python 3.12 仅通过打包检查。
+## Files · 文件
 
-## Downloads / 下载
+The release includes the wheel, its frozen source tarball, `compatibility.json`, CycloneDX `sbom.cdx.json` and `SHA256SUMS`. Run `sha256sum -c SHA256SUMS` with all four files present. The source tarball retains pre-release documentation. Use these notes for the released wheel. Automatic tag snapshots have different hashes. No runtime libraries are bundled. To roll back, remove the package with `python -m pip uninstall ascend-diffrast` and follow the v0.7.1 source installation instructions.
 
-[tar.gz](https://github.com/opusceo/ascend-diffrast/releases/download/v0.7.1/ascend_diffrast-0.7.1.tar.gz) · [ZIP](https://github.com/opusceo/ascend-diffrast/releases/download/v0.7.1/ascend_diffrast-0.7.1.zip) · [SHA256SUMS](https://github.com/opusceo/ascend-diffrast/releases/download/v0.7.1/SHA256SUMS)
-
-Only the tar.gz was qualified on the NPU. Its bundled documentation retains the candidate wording. ZIP is supplementary. Automatic tag snapshots have different hashes.
-
-仅 tar.gz 在 NPU 上完成验证，包内文档保留候选版措辞。ZIP 为补充包，平台自动生成的源码快照哈希值不同。
-
-    0b6e438cf3396a2ad8c5b66891e99073312ed4ee37fa31bc2d8852d4752b2fd4  ascend_diffrast-0.7.1.tar.gz
-    2f458458b22fb6f8ed00485391d9caa8fb3fa4ac142da385bfe6bcb4abcfe93d  ascend_diffrast-0.7.1.zip
+本次发布包含 wheel、冻结的源码包、兼容性配置、CycloneDX 软件物料清单和 SHA256SUMS。下载全部四个文件后可执行 `sha256sum -c SHA256SUMS`。源码包保留了发布前的文档，安装 wheel 请以本说明为准。平台自动生成的源码快照哈希值不同。运行时库需另行安装。回退时先执行 `python -m pip uninstall ascend-diffrast`，再按 v0.7.1 的源码安装说明操作。

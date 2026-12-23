@@ -18,7 +18,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ascend_diffrast"
-version = "0.7.1"
+version = "0.8.0"
 description = "Pure Ascend C AI Vector SIMD differentiable rasterization and trilinear mipmap engine for Ascend 910C + torch_npu"
 readme = "README.md"
 # Supported license form: TOML table with text, loadable by setuptools 65.5.

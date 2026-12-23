@@ -1,18 +1,24 @@
-# Ascend-DiffRast 0.7.1
+# Ascend-DiffRast 0.8.0
 
 [中文](README_zh.md) · [Installation](docs/INSTALL.md) · [Migration](docs/MIGRATION_NVDIFFRAST.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changes](CHANGELOG.md)
 
 Differentiable rendering for Huawei Ascend. Ascend C kernels implement rasterization, attribute interpolation, antialiasing and texture sampling. PyTorch autograd connects these operations to optimization. The package also provides direct GGX shading, image-based lighting and an adjoint initializer for multi-view baking.
 
-**Source release. [Verified archives](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.7.1) · Ascend 910C, CANN 9.0.0, CPython 3.11.4.** Native operators require an Ascend NPU. Import alone does not test the extension. See [validation and limitations](docs/INSTALL.md) before upgrading. No CUDA code or third-party renderer binaries are bundled.
+## Install the native wheel
 
-## Installing
+[GitHub release](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.8.0) · [AtomGit release](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast/releases/tag/v0.8.0)
 
-Install from the hash-verified source archive with the preinstalled stack listed in [docs/INSTALL.md](docs/INSTALL.md):
+Download the wheel for Linux aarch64 and CPython 3.11. The tested stack is Ascend 910C A3, CANN 9.0.0, Python 3.11.4, torch 2.7.1+cpu and torch_npu 2.7.1.post4. Check the [runtime profile](docs/INSTALL.md) first. Load CANN's `set_env.sh` in a clean environment with these dependencies installed, then run in the download directory. The self-test uses the NPU.
 
 ```bash
-python -m pip install --no-build-isolation --no-deps .
+set -e
+wheel=ascend_diffrast-0.8.0-cp311-cp311-linux_aarch64.whl
+echo "f43f14d78df578e4e98a8c442612fa3f929fb2cb9bbffd6e89414f76b0aeabd0  $wheel" | sha256sum -c -
+PYTHONNOUSERSITE=1 python -m pip install --no-deps --no-index --only-binary=:all: "./$wheel"
+ascend-diffrast doctor --self-test
 ```
+
+See [release notes](RELEASE_NOTES.md) for validation and rollback, or [build from source](docs/INSTALL.md#preinstalled-build-requirements).
 
 Build isolation is not used, because the build needs the preinstalled `torch`, `torch_npu`, `pybind11` and CANN toolkit. A third-party `egg_info.writers` plugin that fails to import no longer aborts the build; a plugin that imports still runs. See `ASCEND_DIFFRAST_EGG_INFO_WRITERS` in [docs/INSTALL.md](docs/INSTALL.md).
 

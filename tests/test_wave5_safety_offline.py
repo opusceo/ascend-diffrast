@@ -337,7 +337,7 @@ class Wave5SafetyOfflineTests(unittest.TestCase):
                     setattr(self, name, lambda *args, **kwargs: None)
 
         class FakeDR:
-            __version__ = "0.7.1"
+            __version__ = "0.8.0"
             @staticmethod
             def get_trilinear_backend(): return "v03"
             def __init__(self):

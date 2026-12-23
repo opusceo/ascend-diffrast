@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0 · 2026-12-23
+
+- Added a prebuilt CPython 3.11 wheel for Linux aarch64 on Ascend 910C A3 with CANN 9.0.0. See [release notes](RELEASE_NOTES.md) for the exact runtime and checksum.
+- All 49 native tests passed on the installed wheel. The default backend remains v03.
+
 ## 0.7.1 · 2026-12-21
 
 - The package version is `0.7.1`. The published `0.7.0` archive and its qualified native results are unchanged.

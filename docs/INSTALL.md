@@ -1,13 +1,17 @@
 # Installation and support envelope / 安装与支持范围
 
+## Native wheel / 原生 wheel
+
+[Download and verify the wheel / 下载并校验 wheel](../RELEASE_NOTES.md). Use the runtime below with glibc 2.31 and the C++11 ABI enabled. The source-build instructions are optional. 请使用下表中的运行环境、glibc 2.31 和启用 C++11 ABI 的框架。安装 wheel 无需编译。
+
 | Component | Qualification target | Evidence scope |
 |---|---|---|
-| Hardware | Ascend 910C A3, Ascend910_9362 | One card, single-device operation verified in 0.7.1 |
+| Hardware | Ascend 910C A3, Ascend910_9362 | One card, single-device operation verified in 0.8.0 |
 | Operating system | Ubuntu 20.04.5 LTS, Linux aarch64 | Observed host image, npu-smi 25.5.5 |
-| Runtime | CANN 9.0.0, Python 3.11.4 | Source build, CPython 3.11 ABI |
+| Runtime | CANN 9.0.0, Python 3.11.4 | Native wheel, CPython 3.11 ABI |
 | Framework | torch 2.7.1+cpu with torch_npu 2.7.1.post4 | NPU execution through torch_npu |
-| Build | CMake (3.20.5 observed), pybind11 3.1.0, setuptools, wheel | Preinstall with the matching framework. Declared floor is setuptools 65.5; the qualified host ran a setuptools build that reports the >= 77 license deprecation, exact version not recorded |
-| Installer | pip 23.1.2 observed on the qualified host | Newer pip works; not separately qualified |
+| Source build only | CMake 3.20.5, pybind11 3.1.0, setuptools 65.5.0, wheel 0.48.0 | Observed tools, not needed to install the wheel |
+| Installer | pip 26.3 | Observed on the qualified host |
 | Other hosts | Python 3.12 packaging checks | No native support claim for another ABI, accelerator or OS |
 
 ## Preinstalled build requirements
