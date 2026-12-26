@@ -1,4 +1,4 @@
-# Ascend-DiffRast 0.8.0
+# Ascend-DiffRast 0.8.1
 
 [English](README.md) · [安装与兼容性](docs/INSTALL.md) · [迁移指南](docs/MIGRATION_NVDIFFRAST_zh.md) · [基准测试](docs/BENCHMARKS.md) · [版本记录](CHANGELOG.md)
 
@@ -6,20 +6,19 @@
 
 ## 安装预编译 wheel
 
-[GitHub 下载](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.8.0) · [AtomGit 下载](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast/releases/tag/v0.8.0)
+[GitHub 下载](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.8.1) · [AtomGit 下载](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast/releases/tag/v0.8.1)
 
 适用于 Linux aarch64 和 CPython 3.11。已验证的环境为昇腾 910C A3、CANN 9.0.0、Python 3.11.4、torch 2.7.1+cpu 和 torch_npu 2.7.1.post4。请先核对[运行环境](docs/INSTALL.md)，在已安装上述依赖的干净环境中加载 CANN 的 `set_env.sh`，然后在下载目录执行以下命令。自检会使用 NPU。
 
 ```bash
 set -e
-wheel=ascend_diffrast-0.8.0-cp311-cp311-linux_aarch64.whl
-echo "f43f14d78df578e4e98a8c442612fa3f929fb2cb9bbffd6e89414f76b0aeabd0  $wheel" | sha256sum -c -
+wheel=ascend_diffrast-0.8.1-cp311-cp311-linux_aarch64.whl
+echo "779c27ec4fca5c266ef36a01ca75cd8b0afde3ba8109779a2451d8579e9dc4a7  $wheel" | sha256sum -c -
 PYTHONNOUSERSITE=1 python -m pip install --no-deps --no-index --only-binary=:all: "./$wheel"
 ascend-diffrast doctor --self-test
 ```
 
 验证结果及回退步骤见[发行说明](RELEASE_NOTES.md)，源码编译方法见[安装指南](docs/INSTALL.md)。
-
 
 ## 检查安装
 
@@ -52,6 +51,6 @@ print(rgb.shape, torch.isfinite(tex.grad).all().item())
 
 示例使用平面 RGB 纹理和 64 个采样点。光栅结果最后一行为从 1 开始的三角形编号，0 表示背景。更多示例见[逆纹理优化](examples/quickstart_v03.py)和[材质烘焙](examples/pbr_bake_v06.py)。
 
-默认 v03 支持 RGB FP32。v04 提供版本化缓存，大规模计划可能转入 v05。通用通道与低精度存储请显式调用 `trilinear_texture(..., backend="v05")`。v05 使用即时执行，前向和反向必须使用同一设备和流。底层打包接口及融合插值接口不接受显式 v05。实验性鲁棒重建不属于公开 API，本版不保证在噪声、离群值和曝光变化下的重建质量。
+默认 `v03` 支持 RGB FP32。`v04` 仅支持 RGB FP32 且 `fine_tiles <= 8192`，并提供版本化缓存与 `NPUGraph` 捕获。**0.8.0 → 0.8.1 变更**：显式 `backend="v04"` 不再自动转入 `v05`，超限或不支持的配置会在调用内核前抛出 `ValueError`。通用通道、低精度存储或超大计划请显式调用 `trilinear_texture(..., backend="v05")` 或确定性的 `backend="auto"`（可通过 `ascend_diffrast.mipmap.resolve_trilinear_backend(...)` 查询实际选择的后端）。`v05` 仅支持即时执行且前向与反向必须使用同一设备和流。底层打包接口及融合插值接口拒绝 `v05` 和 `auto`。实验性鲁棒重建不属于公开 API，本版不保证在噪声、离群值和曝光变化下的重建质量。
 
 采用 Apache-2.0 许可证。参见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 和[安全说明](SECURITY.md)。

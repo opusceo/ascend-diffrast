@@ -1,11 +1,16 @@
-"""Experimental Ascend C area-weighted NPOT mipmap and trilinear sampling (V03).
+"""Ascend C area-weighted NPOT mipmap and trilinear sampling operators.
 
 The only execution path is the compiled Ascend C extension on an NPU. There is
 no CPU fallback and no silent substitution: if the extension or the NPU is not
 available, the call raises :class:`MipmapUnavailableError` with the stable
 ``MIPMAP_NPU_UNAVAILABLE`` marker.
 
-This is a research binding, not a stable production API.
+Backend policy (0.8.1+): ``v03`` is the default (3-channel fp32 only).
+Explicit ``v03``, ``v04``, and ``v05`` never redirect to another backend;
+unsupported combinations raise ``ValueError`` before any native kernel call.
+Pass ``backend="auto"`` for deterministic, sync-free selection between
+``v04`` and ``v05``; inspect the resolved backend via
+:func:`resolve_trilinear_backend`.
 """
 from __future__ import annotations
 
@@ -18,7 +23,8 @@ import torch
 
 WRAP = 0
 CLAMP = 1
-_VALID_TRILINEAR_BACKENDS = ("v03", "v04", "v05")
+_VALID_DEFAULT_TRILINEAR_BACKENDS = ("v03", "v04", "v05")
+_VALID_TRILINEAR_BACKENDS = ("v03", "v04", "v05", "auto")
 _DEFAULT_TRILINEAR_BACKEND = "v03"
 _GRAPH_LEASE_IDS = itertools.count(1)
 
@@ -31,14 +37,32 @@ def _validate_trilinear_backend(backend: Optional[str]) -> str:
     if backend is None:
         return _DEFAULT_TRILINEAR_BACKEND
     if not isinstance(backend, str):
-        raise ValueError("backend must be 'v03', 'v04', or 'v05'")
+        raise ValueError("backend must be 'v03', 'v04', 'v05', or 'auto'")
     key = backend.lower()
     if key not in _VALID_TRILINEAR_BACKENDS:
-        raise ValueError("backend must be 'v03', 'v04', or 'v05'")
+        raise ValueError("backend must be 'v03', 'v04', 'v05', or 'auto'")
     return key
 
 
+def _validate_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _validate_storage_dtype_id(storage_dtype_id: int) -> int:
+    if isinstance(storage_dtype_id, bool) or not isinstance(storage_dtype_id, int):
+        raise ValueError("storage_dtype_id must be 0 ('fp32'), 1 ('bf16'), or 2 ('fp16')")
+    if storage_dtype_id not in (0, 1, 2):
+        raise ValueError("storage_dtype_id must be 0 ('fp32'), 1 ('bf16'), or 2 ('fp16')")
+    return storage_dtype_id
+
+
 def _estimate_fine_tiles(h: int, w: int, channels: int, coarse_budget_bytes: int) -> int:
+    h = _validate_positive_int(h, "h")
+    w = _validate_positive_int(w, "w")
+    channels = _validate_positive_int(channels, "channels")
+    coarse_budget_bytes = _validate_coarse_budget(coarse_budget_bytes)
     sizes = [(h, w)]
     while sizes[-1][0] != 1 or sizes[-1][1] != 1:
         sizes.append(((sizes[-1][0] + 1) // 2, (sizes[-1][1] + 1) // 2))
@@ -60,12 +84,70 @@ def _estimate_fine_tiles(h: int, w: int, channels: int, coarse_budget_bytes: int
     return total
 
 
-def _should_use_v05(h: int, w: int, channels: int, coarse_budget_bytes: int, backend: str) -> bool:
-    if backend == "v05" or channels != 3:
-        return True
-    if backend == "v04":
-        return _estimate_fine_tiles(h, w, channels, coarse_budget_bytes) > 8192
-    return False
+def _v04_incompatibility_reasons(
+    h: int,
+    w: int,
+    channels: int,
+    coarse_budget_bytes: int,
+    storage_dtype_id: int,
+) -> Tuple[str, ...]:
+    """Return every deterministic reason why v04 cannot execute this shape."""
+    reasons = []
+    if channels != 3:
+        reasons.append(f"channels={channels} != 3")
+    if storage_dtype_id != 0:
+        reasons.append(f"storage_dtype_id={storage_dtype_id} != 0 (non-fp32)")
+    if _estimate_fine_tiles(h, w, channels, coarse_budget_bytes) > 8192:
+        reasons.append("fine_tiles > 8192")
+    return tuple(reasons)
+
+
+def resolve_trilinear_backend(
+    h: int,
+    w: int,
+    channels: int,
+    coarse_budget_bytes: int,
+    backend: Optional[str] = None,
+    storage_dtype_id: int = 0,
+) -> str:
+    """Resolve and validate the exact trilinear backend without host-device sync.
+
+    - ``"v03"`` (default): 3-channel fp32 only; raises ``ValueError`` otherwise.
+    - ``"v04"``: 3-channel fp32 and ``fine_tiles <= 8192`` only; never redirects
+      to ``v05``, raises ``ValueError`` with concrete reasons otherwise.
+    - ``"v05"``: always selects ``v05``.
+    - ``"auto"``: deterministically picks ``v04`` when supported, else ``v05``.
+    """
+    h = _validate_positive_int(h, "h")
+    w = _validate_positive_int(w, "w")
+    channels = _validate_positive_int(channels, "channels")
+    coarse_budget_bytes = _validate_coarse_budget(coarse_budget_bytes)
+    storage_dtype_id = _validate_storage_dtype_id(storage_dtype_id)
+    selected = _validate_trilinear_backend(backend)
+    if selected == "v03":
+        reasons = []
+        if channels != 3:
+            reasons.append(f"channels={channels} != 3")
+        if storage_dtype_id != 0:
+            reasons.append(f"storage_dtype_id={storage_dtype_id} != 0 (non-fp32)")
+        if reasons:
+            raise ValueError(
+                f"v03 backend does not support this configuration ({', '.join(reasons)}); "
+                "use backend='v05' or backend='auto'"
+            )
+        return "v03"
+    if selected == "v04":
+        reasons = _v04_incompatibility_reasons(h, w, channels, coarse_budget_bytes, storage_dtype_id)
+        if reasons:
+            raise ValueError(
+                f"v04 backend does not support this configuration ({', '.join(reasons)}); "
+                "use backend='v05' or backend='auto'"
+            )
+        return "v04"
+    if selected == "v05":
+        return "v05"
+    reasons = _v04_incompatibility_reasons(h, w, channels, coarse_budget_bytes, storage_dtype_id)
+    return "v05" if reasons else "v04"
 
 
 def get_trilinear_backend() -> str:
@@ -74,9 +156,11 @@ def get_trilinear_backend() -> str:
 
 
 def set_trilinear_backend(backend: str) -> str:
-    """Set the default trilinear backend ('v03', 'v04' or 'v05') for A/B testing."""
+    """Set the concrete default trilinear backend ('v03', 'v04' or 'v05')."""
     global _DEFAULT_TRILINEAR_BACKEND
-    _DEFAULT_TRILINEAR_BACKEND = _validate_trilinear_backend(backend)
+    if not isinstance(backend, str) or backend.lower() not in _VALID_DEFAULT_TRILINEAR_BACKENDS:
+        raise ValueError("default backend must be 'v03', 'v04', or 'v05' (not 'auto')")
+    _DEFAULT_TRILINEAR_BACKEND = backend.lower()
     return _DEFAULT_TRILINEAR_BACKEND
 
 
@@ -269,7 +353,7 @@ class _GraphCaptureContext:
 def _tri_ids_from_raster(rast, *, rounded: bool):
     with torch.no_grad() if hasattr(torch, "no_grad") else nullcontext():
         if rounded:
-            return (rast[3] + 0.5).to(torch.int32).contiguous()
+            return _normalize_raster_tri_ids(rast[3])
         return rast[3].to(torch.int32).contiguous()
 
 
@@ -537,9 +621,7 @@ class TrilinearV04PlanCache:
                 tri_idx = tri.long().contiguous()
                 if not validate_indices:
                     tri_idx = tri_idx.clamp(0, vertex_uv.shape[0] - 1)
-                raw_ids = rast[3].to(torch.int32).contiguous()
-                in_range = (raw_ids > 0) & (raw_ids <= int(tri_idx.shape[0]))
-                ids = torch.where(in_range, raw_ids, torch.zeros_like(raw_ids)).contiguous()
+                ids = _normalize_raster_tri_ids(rast[3], num_tris=int(tri_idx.shape[0]))
                 packed = vertex_uv[tri_idx].contiguous()
                 index = (ids.long() - 1).clamp_min(0).clamp_max(int(tri_idx.shape[0]) - 1)
                 corners = packed[index]
@@ -646,6 +728,18 @@ def _check_npu_fp32_tensor(tensor: torch.Tensor, name: str) -> None:
         )
 
 
+def _normalize_raster_tri_ids(
+    rast_id_row: torch.Tensor,
+    num_tris: Optional[int] = None,
+) -> torch.Tensor:
+    """Round float raster triangle IDs to int32 and optionally zero out-of-range IDs."""
+    tri_ids = (rast_id_row + 0.5).to(torch.int32).contiguous()
+    if num_tris is not None:
+        in_range = (tri_ids > 0) & (tri_ids <= int(num_tris))
+        tri_ids = torch.where(in_range, tri_ids, torch.zeros_like(tri_ids)).contiguous()
+    return tri_ids
+
+
 def _validate_base_shape(base_shape: Tuple[int, int]) -> Tuple[int, int]:
     if not isinstance(base_shape, (tuple, list)) or len(base_shape) != 2:
         raise ValueError("base_shape must be (H, W)")
@@ -712,6 +806,28 @@ def pullback_mipmap_pyramid(
     return _C.pullback_mipmap_pyramid(d_levels.contiguous(), h, w, block_dim, channels)
 
 
+def _validate_lod_or_uv_da(
+    lod: Optional[torch.Tensor],
+    uv_da: Optional[torch.Tensor],
+    n: int,
+    device: torch.device,
+) -> None:
+    if (lod is None) == (uv_da is None):
+        raise ValueError("exactly one of lod or uv_da must be provided")
+    if lod is not None:
+        _check_npu_fp32_tensor(lod, "lod")
+        if lod.dim() != 1 or int(lod.shape[0]) != n:
+            raise ValueError("lod must have shape [N]")
+        if lod.device != device:
+            raise ValueError("Expected inputs on the same NPU")
+    if uv_da is not None:
+        _check_npu_fp32_tensor(uv_da, "uv_da")
+        if uv_da.dim() != 2 or tuple(uv_da.shape) != (4, n):
+            raise ValueError("uv_da must have shape [4, N]")
+        if uv_da.device != device:
+            raise ValueError("Expected inputs on the same NPU")
+
+
 def _validate_sampling_inputs(
     pyramid: torch.Tensor,
     base_shape: Tuple[int, int],
@@ -738,19 +854,10 @@ def _validate_sampling_inputs(
         )
     if tri_id.dim() != 1 or int(tri_id.shape[0]) != n:
         raise ValueError("tri_id must have shape [N]")
-    if (lod is None) == (uv_da is None):
-        raise ValueError("exactly one of lod or uv_da must be provided")
-    if lod is not None:
-        _check_npu_fp32_tensor(lod, "lod")
-        if lod.dim() != 1 or int(lod.shape[0]) != n:
-            raise ValueError("lod must have shape [N]")
-    if uv_da is not None:
-        _check_npu_fp32_tensor(uv_da, "uv_da")
-        if uv_da.dim() != 2 or tuple(uv_da.shape) != (4, n):
-            raise ValueError("uv_da must have shape [4, N]")
+    _validate_lod_or_uv_da(lod, uv_da, n, pyramid.device)
     mode = _validate_boundary(boundary_mode)
     bdim = _validate_block_dim(block_dim)
-    if any(t.device != pyramid.device for t in (uv, tri_id, lod, uv_da) if t is not None):
+    if any(t.device != pyramid.device for t in (uv, tri_id) if t is not None):
         raise ValueError("Expected sampling inputs on one NPU")
     return h, w, n, mode, bdim
 
@@ -802,12 +909,19 @@ def trilinear_forward(
         pyramid, base_shape, uv, tri_id, lod, uv_da, boundary_mode, block_dim
     )
     selected = _validate_trilinear_backend(backend)
-    if selected == "v05":
-        raise ValueError("Use trilinear_texture for v05 sampling")
+    if selected in ("v05", "auto"):
+        raise ValueError("Use trilinear_texture for v05/auto sampling")
     if selected == "v04":
+        budget = _validate_coarse_budget(coarse_budget_bytes)
+        try:
+            resolve_trilinear_backend(h, w, 3, budget, selected, 0)
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc}; low-level trilinear_forward does not support v05/auto — "
+                "use trilinear_texture(..., backend='v05' or 'auto')"
+            ) from exc
         capturing = _is_current_stream_capturing()
         _prepare_plan_cache(plan_cache, capturing)
-        budget = _validate_coarse_budget(coarse_budget_bytes)
         _C = _load_extension("trilinear_v04_forward")
         uv_c = uv.contiguous()
         tri_c = tri_id.contiguous()
@@ -882,12 +996,19 @@ def trilinear_backward(
     if grad_out.dim() != 2 or tuple(grad_out.shape) != (3, n):
         raise ValueError("grad_out must have shape [3, N]")
     selected = _validate_trilinear_backend(backend)
-    if selected == "v05":
-        raise ValueError("Use trilinear_texture for v05 sampling")
+    if selected in ("v05", "auto"):
+        raise ValueError("Use trilinear_texture for v05/auto sampling")
     if selected == "v04":
+        budget = _validate_coarse_budget(coarse_budget_bytes)
+        try:
+            resolve_trilinear_backend(h, w, 3, budget, selected, 0)
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc}; low-level trilinear_backward does not support v05/auto — "
+                "use trilinear_texture(..., backend='v05' or 'auto')"
+            ) from exc
         capturing = _is_current_stream_capturing()
         _prepare_plan_cache(plan_cache, capturing)
-        budget = _validate_coarse_budget(coarse_budget_bytes)
         _C = _load_extension("trilinear_v04_backward")
         uv_c = uv.contiguous()
         tri_c = tri_id.contiguous()
@@ -954,13 +1075,14 @@ class _TrilinearTextureFn(torch.autograd.Function):
     ) -> torch.Tensor:
         channels = int(tex_soa.shape[0])
         h, w = int(tex_soa.shape[1]), int(tex_soa.shape[2])
-        use_v05 = _should_use_v05(h, w, channels, coarse_budget_bytes, backend)
-        if storage_dtype_id != 0 and not use_v05:
-            use_v05 = True
-        capturing = _is_current_stream_capturing() if backend in ("v04", "v05") else False
+        actual_backend = resolve_trilinear_backend(
+            h, w, channels, coarse_budget_bytes, backend, storage_dtype_id
+        )
+        use_v05 = actual_backend == "v05"
+        capturing = _is_current_stream_capturing() if actual_backend in ("v04", "v05") else False
         if use_v05 and capturing:
             raise RuntimeError("v05 requires eager execution with a per-forward workspace")
-        if backend in ("v04", "v05"):
+        if actual_backend in ("v04", "v05"):
             _prepare_plan_cache(plan_cache, capturing)
         pyramid = build_mipmap_pyramid(tex_soa, block_dim=block_dim)
         uv_c = uv_soa.contiguous()
@@ -1133,21 +1255,30 @@ def trilinear_texture(
     bdim = _validate_block_dim(block_dim)
     selected = _validate_trilinear_backend(backend)
     storage_dtype_id = _validate_storage_dtype(storage_dtype)
-    if selected == "v03" and (tex_soa.shape[0] != 3 or storage_dtype_id != 0):
-        raise ValueError("v03 backend only supports 3-channel fp32 textures; use backend='v04' or 'v05'")
     budget = _validate_coarse_budget(coarse_budget_bytes)
+    resolved = resolve_trilinear_backend(
+        int(tex_soa.shape[1]),
+        int(tex_soa.shape[2]),
+        int(tex_soa.shape[0]),
+        budget,
+        selected,
+        storage_dtype_id,
+    )
     _check_npu_fp32_tensor(uv_soa, "uv_soa")
     if uv_soa.shape != (2, rast_soa.shape[1]):
         raise ValueError("uv_soa must match raster length [2, N]")
     if any(t.device != tex_soa.device for t in (rast_soa, uv_soa)):
         raise ValueError("Expected inputs on the same NPU")
-    capturing = _is_current_stream_capturing() if selected == "v04" else False
-    if selected == "v04":
+    _validate_lod_or_uv_da(lod, uv_da, int(rast_soa.shape[1]), tex_soa.device)
+    capturing = _is_current_stream_capturing() if resolved in ("v04", "v05") else False
+    if resolved == "v05" and capturing:
+        raise RuntimeError("v05 requires eager execution with a per-forward workspace")
+    if resolved == "v04":
         _prepare_plan_cache(plan_cache, capturing)
     if isinstance(plan_cache, TrilinearV04PlanCache):
         tri_id = plan_cache._tri_ids_for_raster(rast_soa, rounded=True, capturing=capturing)
     else:
-        tri_id = (rast_soa[3] + 0.5).to(torch.int32).contiguous()
+        tri_id = _normalize_raster_tri_ids(rast_soa[3])
     return _TrilinearTextureFn.apply(
         tex_soa.contiguous(),
         uv_soa.contiguous(),
@@ -1156,7 +1287,7 @@ def trilinear_texture(
         uv_da,
         mode,
         bdim,
-        selected,
+        resolved,
         plan_cache,
         bool(frozen_geometry),
         budget,
@@ -1325,7 +1456,7 @@ def interpolate_trilinear(
     ``backend="v03"`` selects the original fused kernel. ``backend="v04"``
     evaluates the same barycentric UV mapping and passes it to the v04
     trilinear engine, including its optional versioned plan cache. The global
-    default remains v03 during Wave 5.
+    default remains ``v03``.
     """
     for name, t in (("tex", tex), ("vertex_uv", vertex_uv), ("rast", rast), ("lod", lod)):
         _check_npu_fp32_tensor(t, name)
@@ -1339,8 +1470,8 @@ def interpolate_trilinear(
             (torch.int32, torch.int64) or tri.ndim != 2 or tri.shape[1] != 3 or not tri.shape[0]):
         raise ValueError("Expected nonempty NPU integer triangles [T,3]")
     selected = _validate_trilinear_backend(backend)
-    if selected == "v05":
-        raise ValueError("Use trilinear_texture for v05 sampling")
+    if selected in ("v05", "auto"):
+        raise ValueError("Use trilinear_texture for v05/auto sampling")
     ids = rast[3]
     if validate_indices:
         if ((tri < 0) | (tri >= vertex_uv.shape[0])).any().item():
@@ -1351,6 +1482,13 @@ def interpolate_trilinear(
     blocks = _validate_block_dim(block_dim)
     if selected == "v04":
         budget = _validate_coarse_budget(coarse_budget_bytes)
+        try:
+            resolve_trilinear_backend(int(tex.shape[1]), int(tex.shape[2]), 3, budget, selected, 0)
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc}; interpolate_trilinear does not support v05/auto — "
+                "use trilinear_texture(..., backend='v05' or 'auto')"
+            ) from exc
         capturing = _is_current_stream_capturing()
         _prepare_plan_cache(plan_cache, capturing)
         if isinstance(plan_cache, TrilinearV04PlanCache):
@@ -1362,9 +1500,7 @@ def interpolate_trilinear(
                 tri_idx = tri.long().contiguous()
                 if not validate_indices:
                     tri_idx = tri_idx.clamp(0, vertex_uv.shape[0] - 1)
-                raw_ids = rast[3].to(torch.int32).contiguous()
-                in_range = (raw_ids > 0) & (raw_ids <= int(tri_idx.shape[0]))
-                tri_ids = torch.where(in_range, raw_ids, torch.zeros_like(raw_ids)).contiguous()
+                tri_ids = _normalize_raster_tri_ids(rast[3], num_tris=int(tri_idx.shape[0]))
                 packed = vertex_uv[tri_idx].contiguous()
                 index = (tri_ids.long() - 1).clamp_min(0).clamp_max(int(tri_idx.shape[0]) - 1)
                 corners = packed[index]
@@ -1388,11 +1524,12 @@ def interpolate_trilinear(
     tri_idx = tri.long()
     if not validate_indices:
         tri_idx = tri_idx.clamp(0, vertex_uv.shape[0] - 1)
+    tri_ids = _normalize_raster_tri_ids(ids, num_tris=int(tri_idx.shape[0]))
     return _FusedTexture.apply(
         tex.contiguous(),
         vertex_uv[tri_idx].contiguous(),
         rast[:2].contiguous(),
-        ids.int().contiguous(),
+        tri_ids,
         lod.contiguous(),
         mode,
         blocks,

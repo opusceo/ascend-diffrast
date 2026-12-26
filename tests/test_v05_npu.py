@@ -59,6 +59,8 @@ class V05NpuTests(unittest.TestCase):
             self.assertAlmostEqual(lhs, rhs, delta=1e-2 * max(1.0, abs(lhs)))
 
     def test_large_atlas_4096x4608_multipass(self):
+        from ascend_diffrast import mipmap
+
         dev = _require_npu()
         tex = torch.rand(3, 4096, 4608, device=dev, dtype=torch.float32, requires_grad=True)
         n = 6 * 512 * 512
@@ -67,7 +69,12 @@ class V05NpuTests(unittest.TestCase):
         rast[3] = 1.0
         lod = torch.full((n,), 0.4, device=dev, dtype=torch.float32)
 
-        out = dr.trilinear_texture(tex, uv, rast, lod=lod, backend="v04", frozen_geometry=True)
+        with self.assertRaisesRegex(ValueError, "fine_tiles > 8192"):
+            dr.trilinear_texture(tex, uv, rast, lod=lod, backend="v04", frozen_geometry=True)
+
+        self.assertEqual(mipmap.resolve_trilinear_backend(4096, 4608, 3, 81920, "auto", 0), "v05")
+
+        out = dr.trilinear_texture(tex, uv, rast, lod=lod, backend="auto", frozen_geometry=True)
         self.assertEqual(tuple(out.shape), (3, n))
         self.assertEqual(int(torch.isnan(out).sum() + torch.isinf(out).sum()), 0)
         out.sum().backward()

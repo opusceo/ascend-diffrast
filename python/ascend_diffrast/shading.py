@@ -28,6 +28,21 @@ def srgb_to_linear(x):
 
 def tangent_to_world(local, normal, tangent, sign=1.):
     """Signed tangent normal, geometric normal, tangent and glTF handedness."""
+    if not isinstance(normal, torch.Tensor) or normal.ndim != 2 or normal.shape[0] != 3:
+        raise ValueError("Expected FP32 or FP64 [3,N] normal tensor")
+    if normal.dtype not in (torch.float32, torch.float64):
+        raise ValueError("Expected FP32 or FP64 [3,N] normal tensor")
+    for x in (local, tangent):
+        if (not isinstance(x, torch.Tensor) or x.shape != normal.shape
+                or x.dtype != normal.dtype or x.device != normal.device):
+            raise ValueError("Incompatible tangent_to_world inputs")
+    if isinstance(sign, bool) or not isinstance(sign, (int, float, torch.Tensor)):
+        raise ValueError("sign must be a scalar number or matching tensor")
+    if isinstance(sign, torch.Tensor):
+        if sign.dtype != normal.dtype or sign.device != normal.device:
+            raise ValueError("Incompatible tangent_to_world sign tensor")
+        if sign.shape not in ((), (normal.shape[1],), (1, normal.shape[1])):
+            raise ValueError("Incompatible tangent_to_world sign shape")
     n = unit(normal)
     local, tangent = unit(local), unit(tangent)
     t = unit(tangent - n * dot(tangent, n))

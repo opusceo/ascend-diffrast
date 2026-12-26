@@ -92,6 +92,7 @@ class Wave5SafetyOfflineTests(unittest.TestCase):
 
         class Loss:
             ndim = 0
+            dtype = "float32"
             device = Device()
 
             def __init__(self):
@@ -337,7 +338,7 @@ class Wave5SafetyOfflineTests(unittest.TestCase):
                     setattr(self, name, lambda *args, **kwargs: None)
 
         class FakeDR:
-            __version__ = "0.8.0"
+            __version__ = "0.8.1"
             @staticmethod
             def get_trilinear_backend(): return "v03"
             def __init__(self):

@@ -1,10 +1,17 @@
-"""Fused C++ RenderWorkspace autograd wrapper for Ascend 910C + torch_npu (v0.2.0)."""
+"""Fused C++ RenderWorkspace autograd wrapper for Ascend 910C + torch_npu."""
 
 from __future__ import annotations
 
 import torch
 
-from . import _C, NATIVE_EXTENSION_AVAILABLE, _pack_triangles, _screen_grad_to_clip_grad
+from . import (
+    _C,
+    NATIVE_EXTENSION_AVAILABLE,
+    _check_npu_fp32_tensor,
+    _pack_triangles,
+    _screen_grad_to_clip_grad,
+    _validate_tri_tensor,
+)
 
 if NATIVE_EXTENSION_AVAILABLE:
     RenderWorkspace = _C.RenderWorkspace
@@ -70,6 +77,19 @@ def fused_render(
     enable_cull: bool = True,
 ) -> torch.Tensor:
     """Execute fused rasterize -> interpolate -> antialias using a persistent RenderWorkspace."""
+    if not isinstance(ws, RenderWorkspace):
+        raise ValueError("ws must be a RenderWorkspace instance")
+    if not isinstance(enable_cull, bool):
+        raise ValueError("enable_cull must be a bool")
+    _check_npu_fp32_tensor(pos, "pos")
+    if pos.dim() != 2 or pos.shape[1] != 4:
+        raise ValueError("pos must have shape [V, 4]")
+    _check_npu_fp32_tensor(attr, "attr")
+    if attr.dim() != 2 or attr.shape != (pos.shape[0], 3):
+        raise ValueError("attr must have shape [V, 3] matching pos")
+    if attr.device != pos.device:
+        raise ValueError("Expected inputs on the same device")
+    _validate_tri_tensor(tri, pos.device)
     return FusedRenderFunction.apply(ws, pos, attr, tri, enable_cull)
 
 

@@ -6,7 +6,7 @@
 
 | Component | Qualification target | Evidence scope |
 |---|---|---|
-| Hardware | Ascend 910C A3, Ascend910_9362 | One card, single-device operation verified in 0.8.0 |
+| Hardware | Ascend 910C A3, Ascend910_9362 | One card, single-device operation verified in 0.8.1 |
 | Operating system | Ubuntu 20.04.5 LTS, Linux aarch64 | Observed host image, npu-smi 25.5.5 |
 | Runtime | CANN 9.0.0, Python 3.11.4 | Native wheel, CPython 3.11 ABI |
 | Framework | torch 2.7.1+cpu with torch_npu 2.7.1.post4 | NPU execution through torch_npu |

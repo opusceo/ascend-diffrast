@@ -1,4 +1,4 @@
-# Ascend-DiffRast 0.8.0
+# Ascend-DiffRast 0.8.1
 
 [中文](README_zh.md) · [Installation](docs/INSTALL.md) · [Migration](docs/MIGRATION_NVDIFFRAST.md) · [Benchmarks](docs/BENCHMARKS.md) · [Changes](CHANGELOG.md)
 
@@ -6,21 +6,19 @@ Differentiable rendering for Huawei Ascend. Ascend C kernels implement rasteriza
 
 ## Install the native wheel
 
-[GitHub release](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.8.0) · [AtomGit release](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast/releases/tag/v0.8.0)
+[GitHub release](https://github.com/opusceo/ascend-diffrast/releases/tag/v0.8.1) · [AtomGit release](https://atomgit.com/gcw_NydHJIdP/ascend-diffrast/releases/tag/v0.8.1)
 
 Download the wheel for Linux aarch64 and CPython 3.11. The tested stack is Ascend 910C A3, CANN 9.0.0, Python 3.11.4, torch 2.7.1+cpu and torch_npu 2.7.1.post4. Check the [runtime profile](docs/INSTALL.md) first. Load CANN's `set_env.sh` in a clean environment with these dependencies installed, then run in the download directory. The self-test uses the NPU.
 
 ```bash
 set -e
-wheel=ascend_diffrast-0.8.0-cp311-cp311-linux_aarch64.whl
-echo "f43f14d78df578e4e98a8c442612fa3f929fb2cb9bbffd6e89414f76b0aeabd0  $wheel" | sha256sum -c -
+wheel=ascend_diffrast-0.8.1-cp311-cp311-linux_aarch64.whl
+echo "779c27ec4fca5c266ef36a01ca75cd8b0afde3ba8109779a2451d8579e9dc4a7  $wheel" | sha256sum -c -
 PYTHONNOUSERSITE=1 python -m pip install --no-deps --no-index --only-binary=:all: "./$wheel"
 ascend-diffrast doctor --self-test
 ```
 
 See [release notes](RELEASE_NOTES.md) for validation and rollback, or [build from source](docs/INSTALL.md#preinstalled-build-requirements).
-
-Build isolation is not used, because the build needs the preinstalled `torch`, `torch_npu`, `pybind11` and CANN toolkit. A third-party `egg_info.writers` plugin that fails to import no longer aborts the build; a plugin that imports still runs. See `ASCEND_DIFFRAST_EGG_INFO_WRITERS` in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Checking the installation
 
@@ -57,12 +55,38 @@ The example uses a planar RGB texture and 64 covered samples. The last raster ro
 
 ## Choosing a backend
 
-| Path | Intended use |
-|---|---|
-| v03 (default) | RGB FP32, including existing applications |
-| v04 | RGB sampling with a versioned cache. Large plans may select v05 internally |
-| v05 | Explicit eager `trilinear_texture` for general channels and reduced storage precision |
+| Backend | Operators | Supported configuration | `NPUGraph` capture |
+|---|---|---|---|
+| `v03` (default) | `trilinear_texture`, `trilinear_forward`, `trilinear_backward`, `interpolate_trilinear` | `channels == 3`, `storage_dtype="fp32"` | Not supported |
+| `v04` | `trilinear_texture`, `trilinear_forward`, `trilinear_backward`, `interpolate_trilinear` | `channels == 3`, `storage_dtype="fp32"`, `fine_tiles <= 8192` | Supported with `TrilinearV04PlanCache` |
+| `v05` | `trilinear_texture` only | General `channels >= 1`, `fp32`/`bf16`/`fp16`, any `fine_tiles` | Rejected (`RuntimeError`) |
+| `auto` | `trilinear_texture` only | Deterministic selection between `v04` and `v05` (no sync, no tuning) | Rejected if resolved to `v05` |
 
-Use finite tensors on one NPU. Use the same stream for a v05 forward and its backward. Packed low-level and fused interpolation calls reject explicit v05. The experimental robust material fitting study is outside the public API. The candidate does not promise robustness to exposure shifts, noise or outliers.
+**Breaking change (0.8.0 → 0.8.1):** explicit `backend="v04"` no longer redirects unsupported inputs (`channels != 3`, non-`fp32` `storage_dtype`, or `fine_tiles > 8192`) to `v05`. It raises `ValueError` with the concrete reasons before any native call. Low-level `trilinear_forward`, `trilinear_backward`, and `interpolate_trilinear` reject `v05` and `auto` (use `trilinear_texture`).
+
+To inspect which backend `auto` chooses without changing return types or global state:
+
+```python
+from ascend_diffrast.mipmap import resolve_trilinear_backend
+
+chosen = resolve_trilinear_backend(
+    h=tex.shape[1], w=tex.shape[2], channels=tex.shape[0],
+    coarse_budget_bytes=81920, backend="auto", storage_dtype_id=0,
+)
+# -> "v04" or "v05"
+```
+
+Migration from 0.8.0:
+
+```python
+# 0.8.0 (silently redirected v04 -> v05):
+rgb = dr.trilinear_texture(tex_4ch, uv, rast, lod=lod, backend="v04")
+
+# 0.8.1 (explicit v05 or deterministic auto):
+rgb = dr.trilinear_texture(tex_4ch, uv, rast, lod=lod, backend="v05")
+rgb = dr.trilinear_texture(tex_4ch, uv, rast, lod=lod, backend="auto")
+```
+
+`set_trilinear_backend(...)` accepts only concrete backends (`"v03"`, `"v04"`, `"v05"`). Use finite tensors on one NPU and the same stream for a `v05` forward and its backward. The experimental robust material fitting study is outside the public API. This release does not promise robustness to exposure shifts, noise or outliers.
 
 Apache-2.0. See [LICENSE](LICENSE), [NOTICE](NOTICE) and [security guidance](SECURITY.md).

@@ -315,7 +315,7 @@ class _NonFiniteExtension(_StandInExtension):
 def _run_self_test(defects=(), **kwargs):
     with mock.patch.object(dr, "_C", _StandInExtension(defects)), mock.patch.object(
         dr, "NATIVE_EXTENSION_AVAILABLE", True
-    ):
+    ), dr._cpu_self_test_context():
         return dr.self_test(device="cpu", **kwargs)
 
 
@@ -442,7 +442,7 @@ class SelfTestTests(unittest.TestCase):
     def test_reports_a_native_exception_instead_of_raising(self):
         with mock.patch.object(dr, "_C", _BrokenExtension()), mock.patch.object(
             dr, "NATIVE_EXTENSION_AVAILABLE", True
-        ):
+        ), dr._cpu_self_test_context():
             report = dr.self_test(device="cpu")
         self.assertFalse(report["ok"])
         self.assertIn("RuntimeError", report["error"])
@@ -476,7 +476,7 @@ class SelfTestTests(unittest.TestCase):
     def test_wrong_output_shape_is_reported_not_raised(self):
         with mock.patch.object(dr, "_C", _WrongShapeExtension()), mock.patch.object(
             dr, "NATIVE_EXTENSION_AVAILABLE", True
-        ):
+        ), dr._cpu_self_test_context():
             report = dr.self_test(device="cpu")
         self.assertFalse(report["ok"])
         self.assertTrue(any("shape" in item for item in report["failures"]), report)
@@ -508,7 +508,7 @@ class SelfTestTests(unittest.TestCase):
     def test_nan_output_is_reported_and_json_serialisable(self):
         with mock.patch.object(dr, "_C", _NonFiniteExtension(float("nan"))), mock.patch.object(
             dr, "NATIVE_EXTENSION_AVAILABLE", True
-        ):
+        ), dr._cpu_self_test_context():
             report = dr.self_test(device="cpu")
         self.assertFalse(report["ok"])
         self.assertTrue(any("non-finite" in item for item in report["failures"]), report)
@@ -518,7 +518,7 @@ class SelfTestTests(unittest.TestCase):
     def test_inf_output_is_reported_and_json_serialisable(self):
         with mock.patch.object(dr, "_C", _NonFiniteExtension(float("inf"))), mock.patch.object(
             dr, "NATIVE_EXTENSION_AVAILABLE", True
-        ):
+        ), dr._cpu_self_test_context():
             report = dr.self_test(device="cpu")
         self.assertFalse(report["ok"])
         self.assertTrue(any("non-finite" in item for item in report["failures"]), report)

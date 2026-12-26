@@ -4,6 +4,12 @@ Implements three modern baking primitives on top of v0.5.0 NPU operators:
 1. 1-Pass Adjoint Warm-Start (exact linear adjoint A^T via trilinear backward)
 2. Laplacian Mipmapping (multi-scale preconditioned texture pyramid)
 3. Pyramid Pull-Push UV gutter padding (O(log N) seamless padding, 100% covered preservation)
+
+Default policy note: this high-level PBR layer intentionally defaults to
+``backend="v05"`` and ``boundary_mode="clamp"`` for UV atlas baking, whereas
+the core sampling operators in ``ascend_diffrast.mipmap`` and
+``ascend_diffrast.texture`` default to ``backend="v03"`` and
+``boundary_mode="wrap"``.
 """
 
 from dataclasses import dataclass, field
@@ -17,9 +23,9 @@ import torch.nn.functional as F
 
 from .mipmap import (
     _estimate_fine_tiles,
-    _should_use_v05,
     _validate_storage_dtype,
     create_trilinear_plan_cache,
+    resolve_trilinear_backend,
     trilinear_texture,
 )
 
@@ -657,8 +663,8 @@ def prepare_multiview_geometry(
     lod = torch.zeros_like(rast_soa[3])
 
     ah, aw = int(atlas_shape[0]), int(atlas_shape[1])
-    use_v05 = _should_use_v05(ah, aw, spec.channels, coarse_budget_bytes, "v04") or (storage_dtype_id != 0)
-    backend = "v05" if use_v05 else "v04"
+    backend = resolve_trilinear_backend(ah, aw, spec.channels, coarse_budget_bytes, "auto", storage_dtype_id)
+    use_v05 = backend == "v05"
     n_total = int(uv_soa.shape[1])
     if use_v05:
         plan_cache = _V05PlanCacheHolder()

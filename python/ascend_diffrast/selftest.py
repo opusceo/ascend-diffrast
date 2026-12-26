@@ -477,6 +477,12 @@ def self_test(
         tri = tri_ref.to(device=target_device)
         grad_out = grad_out_ref.to(device=target_device, dtype=torch.float32)
         rast = rasterize(pos, tri, RESOLUTION, block_dim, True)
+        if tuple(rast.shape) != (4, height * width):
+            failures.append(
+                f"rasterize returned shape {tuple(rast.shape)}, expected (4, {height * width})"
+            )
+            report["ok"] = False
+            return report
         img = interpolate(attr, rast, tri, RESOLUTION, block_dim)
         img.backward(grad_out)
         rast_native = rast.detach().to(device="cpu", dtype=torch.float64)

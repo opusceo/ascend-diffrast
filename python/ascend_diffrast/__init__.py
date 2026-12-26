@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Tuple
 
 import torch
@@ -189,6 +191,62 @@ class _AntialiasFn(torch.autograd.Function):
         return d_img_soa, None, g_pos_aa, None, None, None, None, None
 
 
+def _validate_resolution(resolution: Tuple[int, int]) -> Tuple[int, int]:
+    if not isinstance(resolution, (tuple, list)) or len(resolution) != 2:
+        raise ValueError("resolution must be a 2-tuple (H, W)")
+    h, w = resolution
+    if (
+        isinstance(h, bool) or not isinstance(h, int)
+        or isinstance(w, bool) or not isinstance(w, int)
+        or h < 1 or w < 1
+    ):
+        raise ValueError("resolution dimensions (H, W) must be positive integers")
+    return h, w
+
+
+def _validate_block_dim(block_dim: int) -> int:
+    if isinstance(block_dim, bool) or not isinstance(block_dim, int) or not 1 <= block_dim <= 32:
+        raise ValueError("block_dim must be an integer in [1, 32]")
+    return block_dim
+
+
+def _validate_tri_tensor(tri: torch.Tensor, device: torch.device) -> None:
+    if not isinstance(tri, torch.Tensor):
+        raise ValueError("tri must be a torch.Tensor")
+    if tri.dtype not in (torch.int32, torch.int64):
+        raise ValueError("tri must be an int32 or int64 tensor")
+    if tri.dim() != 2 or tri.shape[1] != 3 or tri.shape[0] < 1:
+        raise ValueError("tri must be a nonempty tensor of shape [T, 3]")
+    if tri.device != device:
+        raise ValueError("Expected inputs on the same device")
+
+
+def _check_fp32_tensor(tensor: torch.Tensor, name: str) -> None:
+    if not isinstance(tensor, torch.Tensor):
+        raise ValueError(f"{name} must be a torch.Tensor")
+    if tensor.dtype != torch.float32:
+        raise ValueError(f"{name} must be float32")
+
+
+_ALLOW_CPU_SELF_TEST: ContextVar[bool] = ContextVar("_ALLOW_CPU_SELF_TEST", default=False)
+
+
+@contextmanager
+def _cpu_self_test_context():
+    """Explicit opt-in scope for self_test(device='cpu') against a mocked extension."""
+    token = _ALLOW_CPU_SELF_TEST.set(True)
+    try:
+        yield
+    finally:
+        _ALLOW_CPU_SELF_TEST.reset(token)
+
+
+def _check_npu_fp32_tensor(tensor: torch.Tensor, name: str) -> None:
+    _check_fp32_tensor(tensor, name)
+    if tensor.device.type != "npu" and not _ALLOW_CPU_SELF_TEST.get():
+        raise ValueError(f"{name} must be on NPU (got {tensor.device.type}); no CPU fallback")
+
+
 def rasterize(
     pos: torch.Tensor,
     tri: torch.Tensor,
@@ -196,8 +254,15 @@ def rasterize(
     block_dim: int = 32,
     enable_cull: bool = True,
 ) -> torch.Tensor:
-    H, W = int(resolution[0]), int(resolution[1])
-    return _RasterizeFn.apply(pos, tri, H, W, block_dim, enable_cull)
+    H, W = _validate_resolution(resolution)
+    bdim = _validate_block_dim(block_dim)
+    if not isinstance(enable_cull, bool):
+        raise ValueError("enable_cull must be a bool")
+    _check_npu_fp32_tensor(pos, "pos")
+    if pos.dim() != 2 or pos.shape[1] != 4:
+        raise ValueError("pos must have shape [V, 4]")
+    _validate_tri_tensor(tri, pos.device)
+    return _RasterizeFn.apply(pos, tri, H, W, bdim, enable_cull)
 
 
 def interpolate(
@@ -207,8 +272,18 @@ def interpolate(
     resolution: Tuple[int, int],
     block_dim: int = 32,
 ) -> torch.Tensor:
-    H, W = int(resolution[0]), int(resolution[1])
-    return _InterpolateFn.apply(attr, rast_soa, tri, H, W, block_dim)
+    H, W = _validate_resolution(resolution)
+    bdim = _validate_block_dim(block_dim)
+    _check_npu_fp32_tensor(attr, "attr")
+    if attr.dim() != 2 or attr.shape[1] != 3:
+        raise ValueError("attr must have shape [V, 3]")
+    _check_npu_fp32_tensor(rast_soa, "rast_soa")
+    if rast_soa.dim() != 2 or rast_soa.shape != (4, H * W):
+        raise ValueError(f"rast_soa must have shape [4, {H * W}]")
+    if rast_soa.device != attr.device:
+        raise ValueError("Expected inputs on the same device")
+    _validate_tri_tensor(tri, attr.device)
+    return _InterpolateFn.apply(attr, rast_soa, tri, H, W, bdim)
 
 
 def antialias(
@@ -220,8 +295,23 @@ def antialias(
     block_dim: int = 32,
     inplace_delta: bool = False,
 ) -> torch.Tensor:
-    H, W = int(resolution[0]), int(resolution[1])
-    return _AntialiasFn.apply(img_soa, rast_soa, pos, tri, H, W, block_dim, bool(inplace_delta))
+    H, W = _validate_resolution(resolution)
+    bdim = _validate_block_dim(block_dim)
+    if not isinstance(inplace_delta, bool):
+        raise ValueError("inplace_delta must be a bool")
+    _check_npu_fp32_tensor(img_soa, "img_soa")
+    if img_soa.dim() != 2 or img_soa.shape != (3, H * W):
+        raise ValueError(f"img_soa must have shape [3, {H * W}]")
+    _check_npu_fp32_tensor(rast_soa, "rast_soa")
+    if rast_soa.dim() != 2 or rast_soa.shape != (4, H * W):
+        raise ValueError(f"rast_soa must have shape [4, {H * W}]")
+    _check_npu_fp32_tensor(pos, "pos")
+    if pos.dim() != 2 or pos.shape[1] != 4:
+        raise ValueError("pos must have shape [V, 4]")
+    if any(t.device != img_soa.device for t in (rast_soa, pos)):
+        raise ValueError("Expected inputs on the same device")
+    _validate_tri_tensor(tri, img_soa.device)
+    return _AntialiasFn.apply(img_soa, rast_soa, pos, tri, H, W, bdim, inplace_delta)
 
 
 from .fused import FusedRenderFunction, RenderWorkspace, fused_render  # noqa: E402

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1 · 2026-12-26
+
+- Breaking change for explicit v04 requests. Unsupported trilinear texture inputs now raise ValueError. Use auto for deterministic selection between v04 and v05. The default remains v03.
+- Unified triangle ID handling across cached and uncached interpolation, tightened input validation, and verified upgrade from 0.8.0 on Ascend 910C.
+
 ## 0.8.0 · 2026-12-23
 
 - Added a prebuilt CPython 3.11 wheel for Linux aarch64 on Ascend 910C A3 with CANN 9.0.0. See [release notes](RELEASE_NOTES.md) for the exact runtime and checksum.

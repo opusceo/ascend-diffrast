@@ -41,8 +41,9 @@ def hybrid_autopilot(loss_fn, optimizer, *, warmup=3, plan_cache=None):
     def body():
         optimizer.zero_grad(set_to_none=False)
         loss = loss_fn()
-        if not isinstance(loss, torch.Tensor) or loss.ndim or loss.device != params[0].device:
-            raise ValueError("loss_fn must return a scalar on the same NPU")
+        if (not isinstance(loss, torch.Tensor) or loss.ndim
+                or loss.dtype != torch.float32 or loss.device != params[0].device):
+            raise ValueError("loss_fn must return a float32 scalar on the same NPU")
         loss.backward()
         return loss.detach()
 

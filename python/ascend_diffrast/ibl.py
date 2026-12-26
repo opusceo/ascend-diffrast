@@ -117,6 +117,30 @@ def prepare(image, height=16, levels=6, samples=512, lut=None):
 
 def shade_ibl(env, color, roughness, metallic, normal, view):
     """Split-sum approximation with continuous LOD and reflected direction."""
+    if not isinstance(env, Environment):
+        raise ValueError("env must be an ibl.Environment instance")
+    if not isinstance(color, torch.Tensor) or color.ndim != 2 or color.dtype not in (torch.float32, torch.float64):
+        raise ValueError("Expected FP32 or FP64 [3,N] base color")
+    for x, channels in zip((color, roughness, metallic, normal, view), (3, 1, 1, 3, 3)):
+        if (not isinstance(x, torch.Tensor) or x.shape != (channels, color.shape[1])
+                or x.dtype != color.dtype or x.device != color.device):
+            raise ValueError("Incompatible IBL shader inputs")
+    if not all(isinstance(t, torch.Tensor) for t in (env.irradiance, env.specular, env.lut)):
+        raise ValueError("Environment tensors must be torch.Tensor instances")
+    if env.irradiance.ndim != 3 or env.irradiance.shape[0] != 3 or min(env.irradiance.shape[1:]) < 2:
+        raise ValueError("env.irradiance must have shape [3, H, W] with H, W >= 2")
+    if (env.specular.ndim != 4 or env.specular.shape[0] < 1
+            or env.specular.shape[1] != 3 or min(env.specular.shape[2:]) < 2):
+        raise ValueError("env.specular must have shape [L, 3, H, W] with L >= 1 and H, W >= 2")
+    if env.lut.ndim != 3 or env.lut.shape[0] != 2 or min(env.lut.shape[1:]) < 2:
+        raise ValueError("env.lut must have shape [2, R, V] with R, V >= 2")
+    env_dtype = env.irradiance.dtype
+    if env_dtype not in (torch.float32, torch.float64):
+        raise ValueError("Environment tensors must be FP32 or FP64")
+    if any(t.dtype != env_dtype for t in (env.specular, env.lut)):
+        raise ValueError("Environment tensors must share the same dtype")
+    if any(t.device != color.device for t in (env.irradiance, env.specular, env.lut)):
+        raise ValueError("Environment tensors must be on the same device as inputs")
     n, v = unit(normal), unit(view)
     nv = dot(n, v).clamp(0, 1)
     r = (clean(roughness).clamp(.05, 1)-.05)/.95
