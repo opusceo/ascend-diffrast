@@ -91,6 +91,7 @@ class BenchSafetyOfflineTests(unittest.TestCase):
                 return self
 
         class Loss:
+            dtype = "float32"
             ndim = 0
             device = Device()
 
